@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Caught You Slacking! — Focus Shield</title>
+  <link rel="stylesheet" href="blocked.css">
+</head>
+<body>
+  <main class="block-card">
+    <div class="scout-badge">
+      <span class="scout-icon">🛡️</span>
+    </div>
+    <h1>Caught you slacking!</h1>
+    <p class="subtitle">Focus Shield is active on <strong id="blocked-domain">this website</strong>.</p>
+    
+    <div class="explanation-box">
+      <p id="rule-detail">This domain is blocked during your focus protection session to help protect your deep work time.</p>
+    </div>
+
+    <div class="actions">
+      <button id="allow-15-btn" class="button button-accent">
+        Allow for 15 minutes
+      </button>
+      <button id="close-tab-btn" class="button button-outline">
+        Close this tab & stay focused
+      </button>
+    </div>
+
+    <p id="action-status" class="status-msg" role="status" aria-live="polite"></p>
+
+    <div class="footer-note">
+      <small>Powered by CaughtYouSlacking · Fail-open protection ensures you are never permanently locked out.</small>
+    </div>
+  </main>
+  <script src="blocked.js"></script>
+</body>
+</html>

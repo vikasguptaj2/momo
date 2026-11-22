@@ -1,0 +1,490 @@
+import Database from 'better-sqlite3';
+import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
+import { app } from 'electron';
+import { join } from 'node:path';
+import { copyFileSync, existsSync, unlinkSync, mkdirSync, readdirSync, statSync } from 'node:fs';
+import { schema, appRules } from './schema.js';
+import { eq } from 'drizzle-orm';
+
+const DDL = `
+CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active', color TEXT NOT NULL DEFAULT '#D6A84B', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', project_id TEXT, status TEXT NOT NULL DEFAULT 'todo', priority TEXT NOT NULL DEFAULT 'medium', estimated_minutes INTEGER, due_at TEXT, parent_task_id TEXT, sort_order INTEGER NOT NULL DEFAULT 0, is_archived INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT '', completed_at TEXT);
+CREATE TABLE IF NOT EXISTS task_history (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, change_type TEXT NOT NULL, old_value TEXT, new_value TEXT, description TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS focus_sessions (id TEXT PRIMARY KEY, task_id TEXT, task_title TEXT NOT NULL, started_at TEXT NOT NULL, resumed_at TEXT, ended_at TEXT, planned_minutes INTEGER NOT NULL, accumulated_seconds INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, workspace_run_id TEXT);
+CREATE TABLE IF NOT EXISTS break_sessions (id TEXT PRIMARY KEY, focus_session_id TEXT, kind TEXT NOT NULL DEFAULT 'short', planned_minutes INTEGER NOT NULL, started_at TEXT NOT NULL, resumed_at TEXT, ended_at TEXT, accumulated_seconds INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, reflection_note TEXT NOT NULL DEFAULT '', outcome TEXT NOT NULL DEFAULT 'rested');
+CREATE TABLE IF NOT EXISTS activity_segments (id TEXT PRIMARY KEY, app_name TEXT NOT NULL, window_title TEXT, category TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT NOT NULL, duration_seconds INTEGER NOT NULL, focus_session_id TEXT);
+CREATE TABLE IF NOT EXISTS idle_segments (id TEXT PRIMARY KEY, started_at TEXT NOT NULL, ended_at TEXT NOT NULL, duration_seconds INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS app_rules (app_name TEXT PRIMARY KEY, category TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS distraction_events (id TEXT PRIMARY KEY, app_name TEXT NOT NULL, created_at TEXT NOT NULL, focus_session_id TEXT, message TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS companion_events (id TEXT PRIMARY KEY, kind TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS milestones (code TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL, achieved_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS user_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS scout_preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS workspace_presets (id TEXT PRIMARY KEY, name TEXT NOT NULL, config_json TEXT NOT NULL, updated_at TEXT NOT NULL, is_archived INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS workspace_runs (id TEXT PRIMARY KEY, preset_id TEXT, preset_name TEXT NOT NULL, task_title TEXT NOT NULL, focus_minutes INTEGER NOT NULL, status TEXT NOT NULL, launch_results_json TEXT NOT NULL, started_at TEXT NOT NULL, completed_at TEXT, focus_session_id TEXT, config_snapshot_json TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS workspace_app_rules (preset_id TEXT NOT NULL, app_name TEXT NOT NULL, category TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(preset_id, app_name));
+CREATE TABLE IF NOT EXISTS p2_workspace_apps (
+  id TEXT PRIMARY KEY, preset_id TEXT NOT NULL, label TEXT NOT NULL, executable_path TEXT NOT NULL,
+  arguments_json TEXT NOT NULL DEFAULT '[]', working_directory TEXT NOT NULL DEFAULT '', launch_order INTEGER NOT NULL DEFAULT 0,
+  delay_seconds INTEGER NOT NULL DEFAULT 0, required INTEGER NOT NULL DEFAULT 0, health_check TEXT NOT NULL DEFAULT 'process_spawn',
+  health_check_target TEXT NOT NULL DEFAULT '', target_display_index INTEGER NOT NULL DEFAULT 0,
+  enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_p2_workspace_apps ON p2_workspace_apps(preset_id,launch_order);
+CREATE TABLE IF NOT EXISTS user_profile (id TEXT PRIMARY KEY, preferred_name TEXT NOT NULL, user_type TEXT NOT NULL, current_goal TEXT NOT NULL, short_term_objective TEXT NOT NULL DEFAULT '', working_days_json TEXT NOT NULL, work_start_time TEXT NOT NULL, work_end_time TEXT NOT NULL, break_start_time TEXT NOT NULL, break_end_time TEXT NOT NULL, quiet_start_time TEXT NOT NULL, quiet_end_time TEXT NOT NULL, timezone TEXT NOT NULL, communication_style TEXT NOT NULL, interaction_frequency TEXT NOT NULL, default_focus_minutes INTEGER NOT NULL DEFAULT 25, default_break_minutes INTEGER NOT NULL DEFAULT 5, preferred_rhythm TEXT NOT NULL DEFAULT 'pomodoro', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS mood_checkins (id TEXT PRIMARY KEY, mood TEXT NOT NULL, energy INTEGER NOT NULL, motivation INTEGER NOT NULL, support_style TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL, session_id TEXT, daily_plan_date TEXT, updated_at TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS daily_plan_items (date TEXT NOT NULL, task_id TEXT NOT NULL, kind TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, PRIMARY KEY(date, task_id));
+CREATE TABLE IF NOT EXISTS session_reflections (id TEXT PRIMARY KEY, session_id TEXT NOT NULL UNIQUE, outcome TEXT NOT NULL, note TEXT NOT NULL, next_action TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS recovery_events (id TEXT PRIMARY KEY, focus_session_id TEXT, app_name TEXT NOT NULL, action TEXT NOT NULL, outcome TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS routines (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', steps_json TEXT NOT NULL, is_built_in INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS routine_runs (id TEXT PRIMARY KEY, routine_id TEXT NOT NULL, routine_name TEXT NOT NULL, steps_json TEXT NOT NULL, current_step_index INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, started_at TEXT NOT NULL, completed_at TEXT);
+CREATE INDEX IF NOT EXISTS idx_routine_runs_status ON routine_runs(status, started_at);
+CREATE INDEX IF NOT EXISTS idx_activity_started ON activity_segments(started_at);
+CREATE INDEX IF NOT EXISTS idx_idle_started ON idle_segments(started_at);
+CREATE INDEX IF NOT EXISTS idx_focus_started ON focus_sessions(started_at);
+CREATE INDEX IF NOT EXISTS idx_break_started ON break_sessions(started_at);
+CREATE INDEX IF NOT EXISTS idx_distraction_created ON distraction_events(created_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id);
+CREATE INDEX IF NOT EXISTS idx_tasks_archived ON tasks(is_archived);
+CREATE INDEX IF NOT EXISTS idx_task_history_task ON task_history(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_mood_created ON mood_checkins(created_at);
+CREATE INDEX IF NOT EXISTS idx_recovery_created ON recovery_events(created_at);
+CREATE INDEX IF NOT EXISTS idx_plan_date ON daily_plan_items(date, sort_order);
+CREATE TABLE IF NOT EXISTS breadcrumbs (id TEXT PRIMARY KEY, task_id TEXT, session_id TEXT, text TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_breadcrumbs_task ON breadcrumbs(task_id, created_at);
+CREATE TABLE IF NOT EXISTS notification_history (id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, category TEXT NOT NULL DEFAULT 'system', dedupe_key TEXT, created_at TEXT NOT NULL, is_read INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_notification_history_created ON notification_history(created_at);
+CREATE VIRTUAL TABLE IF NOT EXISTS tasks_fts USING fts5(task_id UNINDEXED, title, description);
+CREATE TRIGGER IF NOT EXISTS trg_tasks_fts_insert AFTER INSERT ON tasks BEGIN
+  INSERT INTO tasks_fts(task_id, title, description) VALUES (new.id, new.title, new.description);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_tasks_fts_update AFTER UPDATE ON tasks BEGIN
+  DELETE FROM tasks_fts WHERE task_id = old.id;
+  INSERT INTO tasks_fts(task_id, title, description) VALUES (new.id, new.title, new.description);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_tasks_fts_delete AFTER DELETE ON tasks BEGIN
+  DELETE FROM tasks_fts WHERE task_id = old.id;
+END;
+`;
+
+export const DEFAULT_PROFILE = {
+  id: 'local', preferred_name: 'Friend', user_type: 'custom', current_goal: '', short_term_objective: '', working_days_json: '[1,2,3,4,5]',
+  work_start_time: '09:00', work_end_time: '18:00', break_start_time: '13:00', break_end_time: '14:00',
+  quiet_start_time: '22:00', quiet_end_time: '08:00', timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+  communication_style: 'gentle', interaction_frequency: 'normal',
+  default_focus_minutes: 25, default_break_minutes: 5, preferred_rhythm: 'pomodoro'
+};
+
+export class Storage {
+  readonly filePath: string;
+  readonly raw: Database.Database;
+  readonly db: BetterSQLite3Database<typeof schema>;
+
+  constructor(customPath?: string) {
+    let path = customPath;
+    if (!path) {
+      try {
+        path = join(app.getPath('userData'), 'caught-you-slacking.sqlite');
+      } catch {
+        path = ':memory:';
+      }
+    }
+    this.filePath = path;
+
+    // A validated restore is staged by the user in-app and applied before SQLite opens on next launch.
+    if (path !== ':memory:') {
+      try {
+        const restorePending = join(app.getPath('userData'), 'restore-pending.sqlite');
+        if (existsSync(restorePending)) {
+          if (existsSync(path)) {
+            // Checkpoint the current WAL before preserving/replacing the database file.
+            const current = new Database(path);
+            try { current.pragma('wal_checkpoint(TRUNCATE)'); } finally { current.close(); }
+            copyFileSync(path, `${path}.pre-restore-${new Date().toISOString().replaceAll(':','-')}.bak`);
+          }
+          // A WAL/SHM from the previous database must never be replayed against the restored file.
+          for (const sidecar of [`${path}-wal`, `${path}-shm`]) if (existsSync(sidecar)) unlinkSync(sidecar);
+          copyFileSync(restorePending, path); unlinkSync(restorePending);
+        }
+      } catch {
+        // Continue opening database even if staging path check encounters environment limitation
+      }
+    }
+
+    this.raw = new Database(path);
+    if (path !== ':memory:') {
+      this.raw.pragma('journal_mode = WAL');
+      try {
+        const quickCheck = this.raw.pragma('quick_check', { simple: true });
+        if (quickCheck !== 'ok') {
+          console.error('[storage] SQLite quick_check integrity issue detected:', quickCheck);
+          const corruptBackup = `${path}.corrupt-${Date.now()}.bak`;
+          try { copyFileSync(path, corruptBackup); console.warn(`[storage] Created safety backup of corrupt database: ${corruptBackup}`); } catch {}
+        }
+      } catch (err) {
+        console.warn('[storage] quick_check could not be completed:', err);
+      }
+    }
+    this.raw.pragma('busy_timeout = 5000');
+    this.raw.pragma('foreign_keys = ON');
+
+    // Run versioned migrations idempotently
+    this.runMigrations();
+
+    // Upgrade existing installs in place. New columns are nullable or have safe defaults.
+    this.ensureColumn('focus_sessions', 'workspace_run_id', 'TEXT');
+    this.ensureColumn('workspace_runs', 'config_snapshot_json', "TEXT NOT NULL DEFAULT '{}'");
+    this.ensureColumn('workspace_presets', 'is_archived', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('break_sessions', 'reflection_note', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('break_sessions', 'outcome', "TEXT NOT NULL DEFAULT 'rested'");
+    this.ensureColumn('tasks', 'description', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('tasks', 'project_id', 'TEXT');
+    this.ensureColumn('tasks', 'status', "TEXT NOT NULL DEFAULT 'todo'");
+    this.ensureColumn('tasks', 'priority', "TEXT NOT NULL DEFAULT 'medium'");
+    this.ensureColumn('tasks', 'estimated_minutes', 'INTEGER');
+    this.ensureColumn('tasks', 'due_at', 'TEXT');
+    this.ensureColumn('tasks', 'parent_task_id', 'TEXT');
+    this.ensureColumn('tasks', 'sort_order', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('tasks', 'is_archived', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('tasks', 'updated_at', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('mood_checkins', 'session_id', 'TEXT');
+    this.ensureColumn('mood_checkins', 'daily_plan_date', 'TEXT');
+    this.ensureColumn('mood_checkins', 'updated_at', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('session_reflections', 'next_action', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('session_reflections', 'updated_at', "TEXT NOT NULL DEFAULT ''");
+    this.raw.exec("UPDATE tasks SET updated_at = created_at WHERE updated_at = '' OR updated_at IS NULL");
+    this.raw.exec("UPDATE tasks SET status = 'completed' WHERE completed_at IS NOT NULL AND status = 'todo'");
+    try {
+      this.raw.exec(`
+        INSERT INTO tasks_fts(task_id, title, description)
+        SELECT id, title, description FROM tasks
+        WHERE id NOT IN (SELECT task_id FROM tasks_fts);
+      `);
+    } catch {
+      /* ignore if fts already populated */
+    }
+
+    this.db = drizzle(this.raw, { schema });
+    this.seedRules();
+    this.seedSettings();
+    this.seedProfile();
+  }
+
+  private runMigrations() {
+    this.raw.exec(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at TEXT NOT NULL
+      );
+    `);
+    this.raw.exec(DDL);
+    this.ensureColumn('user_profile', 'short_term_objective', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('user_profile', 'default_focus_minutes', "INTEGER NOT NULL DEFAULT 25");
+    this.ensureColumn('user_profile', 'default_break_minutes', "INTEGER NOT NULL DEFAULT 5");
+    this.ensureColumn('user_profile', 'preferred_rhythm', "TEXT NOT NULL DEFAULT 'pomodoro'");
+    const appliedRows = this.raw.prepare('SELECT version FROM schema_migrations').all() as Array<{ version: number }>;
+    const applied = new Set(appliedRows.map(r => r.version));
+    const migrations = [
+      { version: 1, name: 'core_schema' },
+      { version: 2, name: 'workspaces_and_profile' },
+      { version: 3, name: 'reflections_and_routines' },
+      { version: 4, name: 'indexes_and_columns' },
+      { version: 5, name: 'profile_preferences_p01' },
+      { version: 6, name: 'tasks_p02_enhancements' }
+    ];
+    for (const m of migrations) {
+      if (!applied.has(m.version)) {
+        this.raw.prepare('INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
+          .run(m.version, m.name, new Date().toISOString());
+      }
+    }
+  }
+
+  private ensureColumn(table: string, column: string, definition: string) {
+    const columns = this.raw.pragma(`table_info(${table})`) as Array<{ name: string }>;
+    if (!columns.some(item => item.name === column)) this.raw.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+
+  private seedRules() {
+    const defaults = [
+      ['Code.exe', 'productive'], ['devenv.exe', 'productive'], ['notepad.exe', 'productive'], ['WindowsTerminal.exe', 'productive'], ['powershell.exe', 'productive'], ['pwsh.exe', 'productive'],
+      ['Instagram.exe', 'distracting'], ['TikTok.exe', 'distracting']
+    ] as const;
+    for (const [appName, category] of defaults) {
+      const existing = this.db.select().from(appRules).where(eq(appRules.appName, appName)).get();
+      if (!existing) this.db.insert(appRules).values({ appName, category, updatedAt: new Date().toISOString() }).run();
+    }
+  }
+
+  private seedSettings() {
+    const defaults: Record<string, unknown> = { onboardingCompleted: false, trackingEnabled: false, captureWindowTitles: false, showCompanion: true, distractionThresholdSeconds: 10, reminderCooldownSeconds: 60, idleThresholdSeconds: 60 };
+    const insert = this.raw.prepare('INSERT OR IGNORE INTO user_settings (key, value) VALUES (?, ?)');
+    for (const [key, value] of Object.entries(defaults)) insert.run(key, JSON.stringify(value));
+  }
+
+  private seedProfile() {
+    const columns = Object.keys(DEFAULT_PROFILE);
+    const placeholders = columns.map(() => '?').join(', ');
+    this.raw.prepare(`INSERT OR IGNORE INTO user_profile (${columns.join(', ')}, created_at, updated_at) VALUES (${placeholders}, ?, ?)`)
+      .run(...Object.values(DEFAULT_PROFILE), new Date().toISOString(), new Date().toISOString());
+  }
+
+  getBackupsDir(): string {
+    let dir = '';
+    try {
+      dir = join(app.getPath('userData'), 'backups');
+    } catch {
+      dir = join(process.cwd(), '.backups');
+    }
+    if (!existsSync(dir)) {
+      mkdirSync(dir, { recursive: true });
+    }
+    return dir;
+  }
+
+  async createBackup(destinationPath?: string, retentionCount = 10) {
+    const backupsDir = this.getBackupsDir();
+    const nowIso = new Date().toISOString().replaceAll(':', '-').slice(0, 19);
+    const target = destinationPath || join(backupsDir, `caught-you-slacking-backup-${nowIso}.sqlite`);
+
+    if (!this.raw.open) {
+      return {
+        id: nowIso,
+        fileName: target.replace(/^.*[/\\]/, ''),
+        filePath: target,
+        sizeBytes: 0,
+        formattedSize: '0 KB',
+        createdAt: new Date().toISOString(),
+        schemaVersion: 1,
+        isVerified: false
+      };
+    }
+
+    // Checkpoint WAL first
+    try {
+      this.raw.pragma('wal_checkpoint(PASSIVE)');
+    } catch {}
+
+    try {
+      await this.raw.backup(target);
+    } catch (err) {
+      if (!this.raw.open) {
+        return {
+          id: nowIso,
+          fileName: target.replace(/^.*[/\\]/, ''),
+          filePath: target,
+          sizeBytes: 0,
+          formattedSize: '0 KB',
+          createdAt: new Date().toISOString(),
+          schemaVersion: 1,
+          isVerified: false
+        };
+      }
+      throw err;
+    }
+
+    // Enforce retention policy on auto-backups in the default backups directory
+    if (!destinationPath && existsSync(backupsDir)) {
+      try {
+        const files = readdirSync(backupsDir)
+          .filter(f => f.startsWith('caught-you-slacking-backup-') && (f.endsWith('.sqlite') || f.endsWith('.db')))
+          .map(f => {
+            const p = join(backupsDir, f);
+            return { path: p, mtime: statSync(p).mtimeMs };
+          })
+          .sort((a, b) => b.mtime - a.mtime);
+
+        if (files.length > retentionCount) {
+          for (const oldFile of files.slice(retentionCount)) {
+            try { unlinkSync(oldFile.path); } catch {}
+          }
+        }
+      } catch {}
+    }
+
+    const st = existsSync(target) ? statSync(target) : { size: 0, birthtime: new Date() };
+    const schemaVersion = (this.raw.pragma('schema_version', { simple: true }) as number) ?? 1;
+
+    return {
+      id: nowIso,
+      fileName: target.replace(/^.*[/\\]/, ''),
+      filePath: target,
+      sizeBytes: st.size,
+      formattedSize: `${(st.size / 1024).toFixed(1)} KB`,
+      createdAt: new Date(st.birthtime || Date.now()).toISOString(),
+      schemaVersion,
+      isVerified: true
+    };
+  }
+
+  listBackups() {
+    const dir = this.getBackupsDir();
+    if (!existsSync(dir)) return [];
+
+    const files = readdirSync(dir).filter(f => f.endsWith('.sqlite') || f.endsWith('.db') || f.endsWith('.bak'));
+    const items: Array<{
+      id: string;
+      fileName: string;
+      filePath: string;
+      sizeBytes: number;
+      formattedSize: string;
+      createdAt: string;
+      schemaVersion: number;
+      isVerified?: boolean;
+    }> = [];
+
+    for (const f of files) {
+      const p = join(dir, f);
+      try {
+        const st = statSync(p);
+        let schemaVer = 0;
+        let isVerified = false;
+        let candidate: Database.Database | null = null;
+        try {
+          candidate = new Database(p, { readonly: true, fileMustExist: true });
+          const integrity = candidate.pragma('integrity_check', { simple: true });
+          isVerified = integrity === 'ok';
+          schemaVer = (candidate.pragma('schema_version', { simple: true }) as number) || 0;
+        } catch {
+          isVerified = false;
+        } finally {
+          candidate?.close();
+        }
+
+        items.push({
+          id: f,
+          fileName: f,
+          filePath: p,
+          sizeBytes: st.size,
+          formattedSize: `${(st.size / 1024).toFixed(1)} KB`,
+          createdAt: new Date(st.mtimeMs).toISOString(),
+          schemaVersion: schemaVer,
+          isVerified
+        });
+      } catch {}
+    }
+
+    return items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  verifyBackup(filePath: string) {
+    if (!existsSync(filePath)) {
+      return {
+        valid: false,
+        integrity: 'missing_file',
+        tablesCount: 0,
+        schemaVersion: 0,
+        sizeBytes: 0,
+        error: 'Backup file does not exist on disk.'
+      };
+    }
+
+    let candidate: Database.Database | null = null;
+    try {
+      const st = statSync(filePath);
+      candidate = new Database(filePath, { readonly: true, fileMustExist: true });
+      const integrity = candidate.pragma('integrity_check', { simple: true });
+      if (integrity !== 'ok') {
+        return {
+          valid: false,
+          integrity: String(integrity),
+          tablesCount: 0,
+          schemaVersion: 0,
+          sizeBytes: st.size,
+          error: 'Integrity check failed: database file is corrupted.'
+        };
+      }
+
+      const tables = (candidate.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map(t => t.name);
+      const required = ['user_profile', 'tasks', 'projects', 'focus_sessions'];
+      const missing = required.filter(t => !tables.includes(t));
+      if (missing.length > 0) {
+        return {
+          valid: false,
+          integrity: 'missing_required_tables',
+          tablesCount: tables.length,
+          schemaVersion: (candidate.pragma('schema_version', { simple: true }) as number) || 0,
+          sizeBytes: st.size,
+          error: `Not a valid CaughtYouSlacking database. Missing tables: ${missing.join(', ')}.`
+        };
+      }
+
+      const schemaVersion = (candidate.pragma('schema_version', { simple: true }) as number) || 0;
+      return {
+        valid: true,
+        integrity: 'ok',
+        tablesCount: tables.length,
+        schemaVersion,
+        sizeBytes: st.size
+      };
+    } catch (err) {
+      return {
+        valid: false,
+        integrity: 'read_error',
+        tablesCount: 0,
+        schemaVersion: 0,
+        sizeBytes: 0,
+        error: err instanceof Error ? err.message : 'Could not read backup file.'
+      };
+    } finally {
+      candidate?.close();
+    }
+  }
+
+  stageRestore(sourceFilePath: string) {
+    const check = this.verifyBackup(sourceFilePath);
+    if (!check.valid) {
+      throw new Error(check.error || 'Cannot stage invalid or corrupted backup.');
+    }
+
+    let targetDir = '';
+    try {
+      targetDir = app.getPath('userData');
+    } catch {
+      targetDir = process.cwd();
+    }
+
+    const stagedPath = join(targetDir, 'restore-pending.sqlite');
+    copyFileSync(sourceFilePath, stagedPath);
+
+    return {
+      staged: true,
+      sourcePath: sourceFilePath,
+      stagedPath,
+      message: 'Backup validated and staged. A pre-restore safety copy will be created before applying. Quit and restart CaughtYouSlacking to finalize.',
+      requiresRestart: true
+    };
+  }
+
+  cancelStagedRestore(): boolean {
+    let targetDir = '';
+    try {
+      targetDir = app.getPath('userData');
+    } catch {
+      targetDir = process.cwd();
+    }
+    const stagedPath = join(targetDir, 'restore-pending.sqlite');
+    if (existsSync(stagedPath)) {
+      try {
+        unlinkSync(stagedPath);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  close() {
+    if (this.raw.open) {
+      try {
+        if (this.filePath !== ':memory:') {
+          this.raw.pragma('wal_checkpoint(PASSIVE)');
+        }
+      } catch {}
+      this.raw.close();
+    }
+  }
+}

@@ -1,0 +1,190 @@
+[
+  {
+    "id": "branch.help_start.root",
+    "trigger": "branch_help_start",
+    "title": "Let us make starting easier.",
+    "expression": "thoughtful",
+    "text": "Starting is often the hardest part. What kind of first step feels doable right now?",
+    "messages": {
+      "supportive": "Starting is often the hardest part, {name}. What kind of first step feels doable right now?",
+      "gentle": "No pressure at all. Let us pick whichever path feels lightest for you today.",
+      "direct": "Pick your starting approach: micro-setup or single objective.",
+      "concise": "How should we start?",
+      "playful": "Trail scouting time! Which path looks friendliest right now? 🐾",
+      "quiet": "Choose what feels right."
+    },
+    "choices": [
+      {
+        "id": "choice.branch.help_start.five_min",
+        "title": "5-minute micro setup",
+        "action": "continue-branch",
+        "detail": "Just open the file and look at it",
+        "nextDialogueId": "branch.help_start.five_min"
+      },
+      {
+        "id": "choice.branch.help_start.first_step",
+        "title": "Name one tiny action",
+        "action": "continue-branch",
+        "detail": "Clarify the single next action",
+        "nextDialogueId": "branch.help_start.first_step"
+      }
+    ],
+    "i18nKey": "scout.branch.help_start.root"
+  },
+  {
+    "id": "branch.help_start.five_min",
+    "trigger": "branch_help_start_five_min",
+    "title": "Just five minutes.",
+    "expression": "encouraging",
+    "text": "Five minutes only. We open your tools, put hands on keyboard, and stop whenever you want.",
+    "messages": {
+      "supportive": "Five minutes only, {name}. If you want to stop after five minutes, that is totally fine.",
+      "gentle": "Just five minutes. Be gentle with yourself—you do not have to finish the whole thing.",
+      "direct": "Five-minute timer. Open the workspace and begin.",
+      "concise": "Five minutes. Ready.",
+      "playful": "Just a quick 5-minute sniff around the project! Let us do it! 🐾",
+      "quiet": "Five minutes."
+    },
+    "choices": [
+      {
+        "id": "choice.branch.five_min.start",
+        "title": "Start short focus",
+        "action": "start-short-focus",
+        "detail": "Begin with a short, easy block"
+      },
+      {
+        "id": "choice.branch.five_min.tools",
+        "title": "Open workspace first",
+        "action": "open-workspaces",
+        "targetPage": "workspaces",
+        "detail": "Launch your applications"
+      }
+    ],
+    "i18nKey": "scout.branch.help_start.five_min"
+  },
+  {
+    "id": "branch.help_start.first_step",
+    "trigger": "branch_help_start_first_step",
+    "title": "What is the very next action?",
+    "expression": "curious",
+    "text": "What is the physical next action? Not the whole project, just the first paragraph or first function.",
+    "messages": {
+      "supportive": "What is the physical next action, {name}? Just one small sentence or snippet.",
+      "gentle": "Make it as tiny as you need. Even reading the last paragraph counts.",
+      "direct": "Identify the concrete first step and execute.",
+      "concise": "Name the first action.",
+      "playful": "What is the very first pebble on the path? 🐾",
+      "quiet": "One small step."
+    },
+    "choices": [
+      {
+        "id": "choice.branch.first_step.missions",
+        "title": "Choose on Mission Board",
+        "action": "open-missions",
+        "targetPage": "missions",
+        "detail": "Select or write down the mission"
+      },
+      {
+        "id": "choice.branch.first_step.sprint",
+        "title": "Jump straight in",
+        "action": "start-short-focus",
+        "detail": "Start 25m timer"
+      }
+    ],
+    "i18nKey": "scout.branch.help_start.first_step"
+  },
+  {
+    "id": "branch.overwhelmed.root",
+    "trigger": "branch_overwhelmed",
+    "title": "I hear you. Let us take the weight off.",
+    "expression": "concerned",
+    "text": "When everything feels overwhelming, it is usually because too many things are competing for attention.",
+    "messages": {
+      "supportive": "I hear you, {name}. You do not have to carry all of this right now. What is feeling hardest?",
+      "gentle": "Take a deep breath with me. It is okay to set the load down for a moment.",
+      "direct": "Overwhelm detected. Triage immediately: reduce scope or rest.",
+      "concise": "Scope is too large. Let us narrow it.",
+      "playful": "Scout is here to help clear the trail. Let us sort out this clutter! 🐾",
+      "quiet": "Let us pause."
+    },
+    "choices": [
+      {
+        "id": "choice.branch.overwhelmed.scope",
+        "title": "Too many tasks",
+        "action": "continue-branch",
+        "detail": "Narrow focus to one single item",
+        "nextDialogueId": "branch.overwhelmed.too_many"
+      },
+      {
+        "id": "choice.branch.overwhelmed.rest",
+        "title": "I am exhausted",
+        "action": "continue-branch",
+        "detail": "Give yourself permission to pause",
+        "nextDialogueId": "branch.overwhelmed.tired"
+      }
+    ],
+    "i18nKey": "scout.branch.overwhelmed.root"
+  },
+  {
+    "id": "branch.overwhelmed.too_many",
+    "trigger": "branch_overwhelmed_too_many",
+    "title": "One single priority.",
+    "expression": "thoughtful",
+    "text": "Everything else can wait. We choose one outcome for the next hour and ignore the rest.",
+    "messages": {
+      "supportive": "Everything else can wait, {name}. Pick one thing; the rest will keep until tomorrow.",
+      "gentle": "Give yourself permission to ignore the rest for now. One thing at a time.",
+      "direct": "Select your single priority and archive or defer the rest.",
+      "concise": "One outcome only.",
+      "playful": "One quest at a time! We will leave the rest at camp. 🐾",
+      "quiet": "One item."
+    },
+    "choices": [
+      {
+        "id": "choice.branch.too_many.missions",
+        "title": "Filter missions",
+        "action": "open-missions",
+        "targetPage": "missions",
+        "detail": "Set one primary mission"
+      },
+      {
+        "id": "choice.branch.too_many.breathe",
+        "title": "Take a 10m pause first",
+        "action": "take-break",
+        "detail": "Clear your head before picking"
+      }
+    ],
+    "i18nKey": "scout.branch.overwhelmed.too_many"
+  },
+  {
+    "id": "branch.overwhelmed.tired",
+    "trigger": "branch_overwhelmed_tired",
+    "title": "Rest is productive.",
+    "expression": "sleepy",
+    "text": "Energy is low, and pushing through exhaustion creates mistakes. A real break is what you need.",
+    "messages": {
+      "supportive": "Your well-being comes first, {name}. A real break now will serve you far better.",
+      "gentle": "Listen to your body. Rest is an essential investment, not lost time.",
+      "direct": "Energy depleted. Step away and recharge.",
+      "concise": "Rest now.",
+      "playful": "Even foxes curl up when the sun goes down. Time for a cozy rest! 🐾",
+      "quiet": "Take a break."
+    },
+    "choices": [
+      {
+        "id": "choice.branch.tired.rest",
+        "title": "Start 15m rest break",
+        "action": "take-break",
+        "detail": "Step away and recharge"
+      },
+      {
+        "id": "choice.branch.tired.wrapup",
+        "title": "Wrap up today",
+        "action": "open-reports",
+        "targetPage": "reports",
+        "detail": "Review today and log off"
+      }
+    ],
+    "i18nKey": "scout.branch.overwhelmed.tired"
+  }
+]

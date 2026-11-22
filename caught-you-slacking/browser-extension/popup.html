@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CaughtYouSlacking — Browser Awareness</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main>
+    <header>
+      <div class="brand">
+        <span class="mark">✦</span>
+        <div>
+          <strong>CaughtYouSlacking</strong>
+          <small>Browser awareness</small>
+        </div>
+      </div>
+      <div id="conn-pill" class="pill disconnected">
+        <span class="dot"></span>
+        <span id="conn-text">Disconnected</span>
+      </div>
+    </header>
+
+    <!-- Active Domain Monitor Card -->
+    <section class="card active-card">
+      <div class="card-head">
+        <span class="label">Active Website</span>
+        <span id="active-timer" class="timer">0s</span>
+      </div>
+      <div id="active-domain" class="domain-text">No active web tab</div>
+    </section>
+
+    <!-- Offline Queue & Sync Card -->
+    <section class="card sync-card">
+      <div class="sync-row">
+        <div>
+          <span class="label">Offline Queue</span>
+          <div id="queue-status" class="small-val">0 pending events</div>
+        </div>
+        <button id="sync-now-btn" class="button button-sm button-ghost" title="Flush queued events to desktop app">
+          Sync now
+        </button>
+      </div>
+      <div id="last-sync" class="micro-note">Last sync: Never</div>
+    </section>
+
+    <!-- Temporary Exceptions Section -->
+    <section id="exceptions-card" class="card exceptions-card" style="display: none;">
+      <div class="card-head">
+        <span class="label">Temporary Exceptions</span>
+      </div>
+      <div id="exceptions-list" class="exceptions-list"></div>
+    </section>
+
+    <!-- Connection & Pairing Form -->
+    <section class="card config-card">
+      <label class="input-label" for="token">
+        Desktop pairing token
+        <input id="token" type="password" placeholder="Paste token from desktop app" autocomplete="off" spellcheck="false">
+      </label>
+
+      <label class="toggle-row">
+        <input id="enabled" type="checkbox">
+        <span class="toggle-text">Enable domain tracking</span>
+      </label>
+
+      <div class="btn-group">
+        <button id="save" class="button button-accent">Save & Connect</button>
+        <button id="unpair-btn" class="button button-danger-outline">Disconnect & Forget</button>
+      </div>
+
+      <p id="status" class="status-box" role="status" aria-live="polite"></p>
+    </section>
+
+    <footer class="footer">
+      <p class="privacy">
+        <strong>Privacy invariant:</strong> Only active domain names and elapsed seconds are captured. No URLs, search terms, page content, or keystrokes are recorded.
+      </p>
+      <a href="options.html" target="_blank" class="settings-link">Privacy & connection settings</a>
+    </footer>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>

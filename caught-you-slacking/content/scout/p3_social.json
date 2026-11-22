@@ -1,0 +1,94 @@
+[
+  {
+    "id": "p3.social.room_joined",
+    "trigger": "p3_room_joined",
+    "title": "Welcome to the Focus Cabin.",
+    "expression": "happy",
+    "text": "You stepped into a shared focus room. Fellow campmates are working quietly alongside you.",
+    "messages": {
+      "supportive": "You stepped into the Focus Cabin, {name}. Fellow campmates are working quietly alongside you.",
+      "gentle": "Welcome to the cabin. Work quietly at your own pace alongside friends.",
+      "direct": "Focus room joined. Maintain silent accountability.",
+      "concise": "Joined room.",
+      "playful": "The camp cabin has company! Let us show our friends some honest focus! 🐾",
+      "quiet": "Room joined."
+    },
+    "featureFlag": "p3_social",
+    "choices": [
+      {
+        "id": "choice.p3.room_joined.sprint",
+        "title": "Join co-op sprint",
+        "action": "start-short-focus",
+        "detail": "Begin synced 25m sprint"
+      }
+    ],
+    "i18nKey": "scout.p3.room_joined"
+  },
+  {
+    "id": "p3.social.buddy_checkin",
+    "trigger": "p3_buddy_checkin",
+    "title": "A quiet wave from your buddy.",
+    "expression": "encouraging",
+    "text": "Your co-working buddy just completed their focus block and sent a gentle wave.",
+    "messages": {
+      "supportive": "Your co-working buddy just completed their focus block, {name}. Quiet accountability in action.",
+      "gentle": "A gentle wave from across the room. We are in this together.",
+      "direct": "Buddy focus block complete. Keep your pace steady.",
+      "concise": "Buddy completed block.",
+      "playful": "Buddy wave received! High paws from across the campsite! 🐾",
+      "quiet": "Buddy active."
+    },
+    "featureFlag": "p3_social",
+    "choices": [
+      {
+        "id": "choice.p3.buddy_checkin.cheer",
+        "title": "Send friendly wave back",
+        "action": "p3-send-cheer",
+        "detail": "Return a silent encouragement"
+      }
+    ],
+    "i18nKey": "scout.p3.buddy_checkin"
+  },
+  {
+    "id": "p3.social.team_win",
+    "trigger": "p3_team_win",
+    "title": "Shared Camp Milestone!",
+    "expression": "celebrating",
+    "text": "Together, your study circle reached 50 collective focus hours this week. Wonderful collective effort!",
+    "messages": {
+      "supportive": "Together, your circle reached 50 focus hours! Wonderful collective dedication, {name}.",
+      "gentle": "A quiet shared celebration. Every single block from everyone contributed.",
+      "direct": "Team milestone unlocked: 50 shared focus hours achieved.",
+      "concise": "Team milestone unlocked.",
+      "playful": "Campfire celebration! Look what we all built together! 🐾",
+      "quiet": "Team milestone achieved."
+    },
+    "featureFlag": "p3_social",
+    "choices": [
+      {
+        "id": "choice.p3.team_win.celebrate",
+        "title": "Celebrate with camp",
+        "action": "celebrate",
+        "detail": "Trigger celebration animation"
+      }
+    ],
+    "i18nKey": "scout.p3.team_win"
+  },
+  {
+    "id": "p3.social.coop_cheer",
+    "trigger": "p3_coop_cheer",
+    "title": "A cheer from camp.",
+    "expression": "proud",
+    "text": "A fellow campmate noticed your steady focus and left some fresh logs by your campfire.",
+    "messages": {
+      "supportive": "A fellow campmate noticed your steady focus and sent warm encouragement, {name}.",
+      "gentle": "Kind thoughts from the community. You are supported here.",
+      "direct": "Camp cheer received.",
+      "concise": "Cheer received.",
+      "playful": "Fresh campfire twigs delivered! The camp is rooting for you! 🐾",
+      "quiet": "Cheer received."
+    },
+    "featureFlag": "p3_social",
+    "i18nKey": "scout.p3.coop_cheer"
+  }
+]

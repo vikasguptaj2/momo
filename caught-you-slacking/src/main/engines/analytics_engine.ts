@@ -48,14 +48,14 @@ export interface RawBreakSession {
 export interface RawActivitySegment {
   app_name: string;
   category: string;
-  started_at: string;
+  started_at?: string;
   duration_seconds: number;
 }
 
 export interface RawBrowserEvent {
   domain: string;
   category: string;
-  started_at: string;
+  started_at?: string;
   duration_seconds: number;
   browser?: string;
 }

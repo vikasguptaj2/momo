@@ -36,7 +36,8 @@ function createTestHarness() {
     id: 'local', preferredName: 'Developer', userType: 'developer', currentGoal: '', shortTermObjective: '', workingDays: [1, 2, 3, 4, 5],
     workStartTime: '09:00', workEndTime: '18:00', breakStartTime: '13:00', breakEndTime: '14:00',
     quietStartTime: '22:00', quietEndTime: '08:00', timezone: 'UTC', communicationStyle: 'gentle', interactionFrequency: 'normal',
-    defaultFocusMinutes: 25, defaultBreakMinutes: 5, preferredRhythm: 'pomodoro'
+    defaultFocusMinutes: 25, defaultBreakMinutes: 5, preferredRhythm: 'pomodoro',
+    createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
   }));
   const focus = new FocusService(storage, () => {});
   const breaks = new BreakService(storage, focus, () => {});

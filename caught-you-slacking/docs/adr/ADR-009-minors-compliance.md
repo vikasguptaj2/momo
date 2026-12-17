@@ -1,66 +1,36 @@
-# ADR-009: Minors Policy, Data Protection Compliance, and User Rights
+# ADR-009: All-Ages Account and Privacy Requirements
 
-**Status:** Proposed  
-**Date:** 2026-11-21  
-**Deciders:** Vikas Gupta, Lead Architect  
-**Technical Scope:** Phase 4 (P3) DPDP Compliance, GDPR, Minors Policy, and Data Portability  
-
----
+**Status:** Proposed — implementation and jurisdiction review required
+**Date:** 2026-11-22
+**Deciders:** Product owner and engineering
+**Scope:** Account onboarding, privacy defaults, and social safeguards
 
 ## Context
 
-Many users in CaughtYouSlacking's core demographic are students preparing for exams or building study habits. Many secondary school students are under 18 years of age.
+CaughtYouSlacking is intended for students, creators, and workers, including people under 18. The product owner has clarified that the application should support **all ages**. Older development docs proposed 18+ accounts and local-only access for minors; those proposals are superseded.
 
-Data protection frameworks globally impose stringent safeguards regarding children's data:
-1. **India's Digital Personal Data Protection (DPDP) Act:** Defines a child as an individual under 18 years of age. Section 9 mandates **verifiable parental consent** before processing any child's personal data. It strictly prohibits tracking, behavioral monitoring, or targeted advertising directed at children (obligations taking effect by May 2027).
-2. **European Union GDPR:** Article 8 sets the age of digital consent between 13 and 16 years, mandating parental authorization for information society services.
-3. **United States COPPA:** Strict parental consent mandates for children under 13.
-
-As a self-funded application built by a solo developer, engineering and maintaining an audited, legally compliant verifiable parental consent verification workflow (e.g., DigiLocker integration or identity token exchange) is out of scope for the initial P3 release.
-
----
+Age-related privacy and consent requirements vary by jurisdiction, service design, data collected, and feature. This ADR does not make a legal determination and must not be used as evidence of compliance. Qualified counsel must review target markets and the actual consent, monitoring, retention, and social designs before those capabilities are launched.
 
 ## Decision
 
-1. **Strict 18+ Age Verification at Account Creation:**
-   - Account signup requires affirmative declaration of age band: *"I confirm I am 18 years of age or older."*
-   - Users who do not meet the 18+ threshold are blocked from creating a cloud account.
-   - The UI plainly informs under-18 users: *"CaughtYouSlacking accounts are currently limited to individuals 18 and older. You can continue using CaughtYouSlacking completely offline in Local Mode with full access to focus rooms, missions, routines, and Scout."*
-
-2. **Full Local Mode Remains Open to Everyone:**
-   - Minors may use the desktop app in Local Mode indefinitely.
-   - In Local Mode, 100% of data resides in local SQLite; zero network packets are transmitted, ensuring zero legal exposure under DPDP child-data processing rules.
-
-3. **Future Parental Consent Flow:**
-   - Prior to opening cloud accounts to users under 18, an audited parental consent integration (utilizing authorized identity tokens under DPDP Rule 10) will be designed with qualified legal counsel.
-
-4. **Right to Erasure & Account Deletion:**
-   - A user may delete their account via Settings $\to$ Account $\to$ Danger Zone.
-   - Account deletion invokes a server-side Edge Function (`account-delete`):
-     - Soft-deletes user profile and revokes all active auth sessions immediately.
-     - Enters a 30-day grace period during which the user may cancel deletion.
-     - Hard-deletes all cloud rows, Space memberships, and Cloudinary media assets after 30 days.
-     - Local SQLite database on the user's PC is left completely intact unless the user explicitly chooses "Also delete local database".
-
-5. **Right to Data Portability & Export:**
-   - Users can export their entire data record at any time in machine-readable JSON and tabular CSV format.
-   - Space owners can export all shared Space contributions.
-   - Account deletion or plan downgrade never locks or prevents access to data export.
-
-6. **Data Retention Limits:**
-   - Room transient events (reactions, check-in chips): retained for **30 days**.
-   - Space activity stream events: retained for **180 days** (customizable 30–365 days).
-   - Client Pulse access view logs: retained for **90 days**.
-   - Audit log records: retained for **1 year**.
-
----
+1. Design account onboarding for users of all ages. Do not block an account solely because the user is under 18.
+2. Require verified email for email/password registration, or a verified provider identity for Google OAuth, before a new installation enters the application.
+3. Preserve existing local data during first-account attachment. Keep authenticated users' local working data available offline and synchronize when online.
+4. Keep detailed desktop and browser activity monitoring off until the user explicitly enables it. Explain collection and retention in clear language, allow pause/withdrawal, and avoid collecting more than needed.
+5. Do not collect a full birth date by default. If age-aware consent is needed, collect the minimum age band or jurisdiction-specific signal established through privacy review.
+6. Before enabling cloud or social features in a market, implement the legally reviewed consent and guardian-consent flow required there. The server must enforce consent state; renderer-only checks do not authorize processing.
+7. Use privacy-protective defaults for social features: private discoverability by default, user-approved sharing, no unsolicited contact by default, and accessible block/report controls. Define age-appropriate safeguards before releasing Spaces, Focus Rooms, Buddy Pairs, or teams.
+8. Account deletion must revoke cloud access promptly, delete cloud records/media according to the published retention policy, and explain local-copy options. Preserve local data unless the user chooses local deletion; provide a safe export path where feasible.
+9. Treat legal review, consent implementation, retention schedule, deletion behavior, and age-appropriate social policy as release gates. Do not claim legal compliance until reviewed and verified.
 
 ## Consequences
 
 ### Positive
-- Total legal safety under Indian DPDP Act, EU GDPR, and US COPPA.
-- Zero liability regarding children's personal data processing at launch.
-- Ethical, respectful treatment of user data with robust export and deletion controls.
+- Product direction includes the intended student audience without hard-coding an 18+ exclusion.
+- Data collection, monitoring, social discovery, and consent can be made explicit, reviewable, and market-aware.
+- The ADR does not promise unimplemented deletion, consent, or compliance behavior.
 
-### Negative / Trade-offs
-- Younger high school students cannot participate in cloud Focus Rooms or shared Spaces during Release 1–2 (they remain local-only).
+### Costs and open decisions
+- Consent and guardian verification may require jurisdiction-specific design, provider services, and operational support.
+- The product must define age bands, markets, guardian workflows, retention periods, and escalation procedures with qualified counsel before cloud/social launch.
+- All-ages cloud support is a product goal; shipping remains gated on the controls required for the chosen markets.

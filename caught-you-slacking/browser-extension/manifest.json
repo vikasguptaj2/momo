@@ -1,5 +1,6 @@
 {
   "manifest_version": 3,
+  "incognito": "not_allowed",
   "name": "CaughtYouSlacking — Browser Awareness",
   "version": "1.0.0",
   "description": "Opt-in domain-level website awareness for CaughtYouSlacking desktop.",

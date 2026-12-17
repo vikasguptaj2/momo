@@ -245,6 +245,14 @@ describe('P2.25 Customization & Personalization', () => {
         p2.importCustomization(JSON.stringify({ formatVersion: '99.0.0' }));
       }).toThrow(/Invalid customization profile package/);
     });
+
+    it('rejects oversized imports and unrecognized fields instead of silently importing extras', () => {
+      expect(() => p2.importCustomization(' '.repeat(65_537))).toThrow(/64 KB limit/);
+      expect(() => p2.importCustomization(JSON.stringify({
+        formatVersion: '1.0.0',
+        profile: { name: 'Unsafe', config: { theme: 'dark', cloudToken: 'must not be imported' } }
+      }))).toThrow(/unsupported settings field/i);
+    });
   });
 
   describe('Profile Persistence & CRUD across Restart', () => {

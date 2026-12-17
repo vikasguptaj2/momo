@@ -15,8 +15,9 @@ import type {
   CustomDurationPreset,
   ThemeMode
 } from '../../shared/types.js';
+import { DEFAULT_DASHBOARD_LAYOUT, validateDashboardLayout } from '../../shared/customization_presets.js';
 
-export const VALID_THEMES: ThemeMode[] = ['midnight', 'warm', 'forest', 'lavender', 'nord'];
+export const VALID_THEMES: ThemeMode[] = ['system', 'light', 'dark', 'high-contrast', 'midnight', 'warm', 'forest', 'lavender', 'nord'];
 
 export const DEFAULT_DURATION_PRESETS: CustomDurationPreset[] = [
   { id: 'pomodoro', name: 'Pomodoro', focusMinutes: 25, breakMinutes: 5 },
@@ -25,8 +26,12 @@ export const DEFAULT_DURATION_PRESETS: CustomDurationPreset[] = [
 ];
 
 export const DEFAULT_CUSTOMIZATION_CONFIG: P2CustomizationConfig = {
-  theme: 'midnight',
+  theme: 'system',
   accentColor: '#D6A84B',
+  dashboardLayout: DEFAULT_DASHBOARD_LAYOUT,
+  rolePresetId: null,
+  workspaceSuggestion: null,
+  ritualSuggestions: [],
   basecampEnvironment: null,
 
   // Scout
@@ -84,7 +89,7 @@ export function validateCustomizationInput(input: P2CustomizationInput): P2Custo
   }
 
   // Theme validation
-  let theme: ThemeMode = 'midnight';
+  let theme: ThemeMode = 'system';
   if (input.theme) {
     if (!VALID_THEMES.includes(input.theme as ThemeMode)) {
       throw new Error(`Unsupported theme "${input.theme}". Choose from: ${VALID_THEMES.join(', ')}.`);
@@ -156,10 +161,25 @@ export function validateCustomizationInput(input: P2CustomizationInput): P2Custo
   }
 
   const soundLib = input.soundLibrary || input.scoutSoundLibrary || 'chime';
+  let dashboardLayout = DEFAULT_DASHBOARD_LAYOUT;
+  if (input.dashboardLayout !== undefined) dashboardLayout = validateDashboardLayout(input.dashboardLayout);
+  const rolePresetId = input.rolePresetId === undefined || input.rolePresetId === null ? null : String(input.rolePresetId);
+  if (rolePresetId !== null && !['student', 'developer', 'freelancer', 'writer-designer', 'general'].includes(rolePresetId)) {
+    throw new Error('Unsupported role customization preset.');
+  }
+  const workspaceSuggestion = input.workspaceSuggestion == null ? null : String(input.workspaceSuggestion).trim().slice(0, 180);
+  const ritualSuggestions = input.ritualSuggestions === undefined ? [] : input.ritualSuggestions;
+  if (!Array.isArray(ritualSuggestions) || ritualSuggestions.length > 8 || ritualSuggestions.some(value => typeof value !== 'string' || !value.trim() || value.length > 120)) {
+    throw new Error('Ritual suggestions must contain up to eight short labels.');
+  }
 
   return {
     theme,
     accentColor,
+    dashboardLayout,
+    rolePresetId,
+    workspaceSuggestion,
+    ritualSuggestions: ritualSuggestions.map(value => value.trim()),
     basecampEnvironment: typeof input.basecampEnvironment === 'string' ? input.basecampEnvironment : null,
 
     scoutScale,
@@ -334,6 +354,30 @@ export function generateCustomizationPreview(
       targetValue: targetConfig.accentColor
     });
   }
+  if (JSON.stringify(currentConfig.dashboardLayout) !== JSON.stringify(targetConfig.dashboardLayout)) {
+    changes.push({
+      category: 'layout', key: 'dashboardLayout', label: 'Dashboard widget order and visibility',
+      currentValue: currentConfig.dashboardLayout ?? [], targetValue: targetConfig.dashboardLayout ?? []
+    });
+  }
+  if (currentConfig.rolePresetId !== targetConfig.rolePresetId) {
+    changes.push({
+      category: 'workflow', key: 'rolePresetId', label: 'Role defaults',
+      currentValue: currentConfig.rolePresetId ?? 'Custom', targetValue: targetConfig.rolePresetId ?? 'Custom'
+    });
+  }
+  if (currentConfig.workspaceSuggestion !== targetConfig.workspaceSuggestion) {
+    changes.push({
+      category: 'workflow', key: 'workspaceSuggestion', label: 'Suggested workspace starter',
+      currentValue: currentConfig.workspaceSuggestion ?? 'None', targetValue: targetConfig.workspaceSuggestion ?? 'None'
+    });
+  }
+  if (JSON.stringify(currentConfig.ritualSuggestions) !== JSON.stringify(targetConfig.ritualSuggestions)) {
+    changes.push({
+      category: 'workflow', key: 'ritualSuggestions', label: 'Suggested rituals',
+      currentValue: currentConfig.ritualSuggestions ?? [], targetValue: targetConfig.ritualSuggestions ?? []
+    });
+  }
 
   // Scout
   if (currentConfig.scoutScale !== targetConfig.scoutScale) {
@@ -363,6 +407,12 @@ export function generateCustomizationPreview(
       targetValue: targetConfig.scoutAppearance || 'classic'
     });
   }
+  if (currentConfig.scoutIdleAnimation !== targetConfig.scoutIdleAnimation) {
+    changes.push({
+      category: 'scout', key: 'scoutIdleAnimation', label: 'Scout motion style',
+      currentValue: currentConfig.scoutIdleAnimation ?? 'gentle', targetValue: targetConfig.scoutIdleAnimation ?? 'gentle'
+    });
+  }
 
   // Durations
   if (currentConfig.focusMinutes !== targetConfig.focusMinutes) {
@@ -381,6 +431,12 @@ export function generateCustomizationPreview(
       label: 'Break Duration',
       currentValue: currentConfig.breakMinutes,
       targetValue: targetConfig.breakMinutes
+    });
+  }
+  if (JSON.stringify(currentConfig.customDurations) !== JSON.stringify(targetConfig.customDurations)) {
+    changes.push({
+      category: 'durations', key: 'customDurations', label: 'Focus and break presets',
+      currentValue: currentConfig.customDurations, targetValue: targetConfig.customDurations
     });
   }
 
@@ -510,14 +566,23 @@ export function clampScoutPositionToDisplay(
  * Exports profile to a versioned JSON package.
  */
 export function exportCustomizationPackage(profile: P2CustomizationProfile): CustomizationExportPackage {
+  // Export only preference data. Runtime position, free-form environment hints, role notes and
+  // custom ritual/workspace text may contain personal or machine-specific information.
+  const portableConfig = {
+    ...profile.config,
+    scoutPosition: null,
+    basecampEnvironment: null,
+    workspaceSuggestion: null,
+    ritualSuggestions: []
+  };
   return {
     formatVersion: '1.0.0',
     app: 'CaughtYouSlacking',
     appVersion: '0.3.0',
     exportedAt: new Date().toISOString(),
     profile: {
-      name: profile.name,
-      config: profile.config
+      name: 'Shared customization',
+      config: portableConfig
     }
   };
 }
@@ -527,9 +592,29 @@ export function exportCustomizationPackage(profile: P2CustomizationProfile): Cus
  */
 export function importCustomizationPackage(jsonContent: string): { valid: boolean; profile?: { name: string; config: P2CustomizationConfig }; error?: string } {
   try {
+    if (typeof jsonContent !== 'string' || jsonContent.length > 65_536) {
+      return { valid: false, error: 'Customization profile package exceeds the 64 KB limit.' };
+    }
     const pkg = JSON.parse(jsonContent);
     if (!pkg || typeof pkg !== 'object' || !pkg.profile || typeof pkg.profile !== 'object') {
       return { valid: false, error: 'Invalid customization profile package: missing "profile" root object.' };
+    }
+    const allowedPackageKeys = new Set(['formatVersion', 'app', 'appVersion', 'exportedAt', 'profile']);
+    if (Object.keys(pkg).some(key => !allowedPackageKeys.has(key))) {
+      return { valid: false, error: 'Invalid customization profile package: unsupported top-level field.' };
+    }
+    if (!pkg.profile.config || typeof pkg.profile.config !== 'object' || Array.isArray(pkg.profile.config)) {
+      return { valid: false, error: 'Invalid customization profile package: settings must be an object.' };
+    }
+    if (Object.keys(pkg.profile).some(key => key !== 'name' && key !== 'config')) {
+      return { valid: false, error: 'Invalid customization profile package: unsupported profile field.' };
+    }
+    const allowedConfigKeys = new Set([
+      ...Object.keys(DEFAULT_CUSTOMIZATION_CONFIG), 'id', 'name', 'durationPresets', 'soundLibrary',
+      'focusVolume', 'breakVolume', 'distractionVolume', 'milestoneVolume', 'osNotifications', 'notificationCategories'
+    ]);
+    if (Object.keys(pkg.profile.config).some(key => !allowedConfigKeys.has(key))) {
+      return { valid: false, error: 'Invalid customization profile package: unsupported settings field.' };
     }
     if (pkg.formatVersion !== '1.0.0') {
       // Version guard

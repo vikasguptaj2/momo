@@ -5,6 +5,8 @@
 **Deciders:** Vikas Gupta, Lead Architect  
 **Technical Scope:** Phase 4 (P3) Data Classification, Privacy Boundaries, and Role Visibility  
 
+> **Current-policy note (2026-11-22):** Keep these classifications as privacy guidance, but ADR-010 supersedes the proposed opt-in/local-only sync launch model. Supabase is the cloud system of record and SQLite the offline working replica. Before syncing any category, define and disclose its eligibility; detailed monitoring and private journal/mood content must not be silently uploaded or shared.
+
 ---
 
 ## Context

@@ -1,5 +1,5 @@
 import { app, BrowserWindow, Menu, Tray, nativeImage, shell, powerMonitor, safeStorage, session } from 'electron';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { Storage } from './database/storage.js';
 import { SettingsService } from './services/settings.js';
 import { FocusService } from './services/focus.js';
@@ -16,14 +16,25 @@ import { registerIpc } from './ipc.js';
 import { notify, defaultNotificationService } from './services/notifications.js';
 import { P1Service } from './services/p1.js';
 import { P2Service } from './services/p2.js';
-import { ReadinessService } from './services/readiness.js';
+import { ReadinessService, recordDiagnosticsError } from './services/readiness.js';
 import { BrowserBridgeService } from './services/browser_bridge.js';
+
+const mainModuleStartedAt = performance.now();
+const startupPhases: Record<string, number> = { mainModuleLoaded: 0 };
+const markStartupPhase = (name: string) => { startupPhases[name] = Math.round(performance.now() - mainModuleStartedAt); };
+const performanceProbe = process.env.CYS_PERF_PROBE === '1';
+if (performanceProbe && process.env.CYS_DIAGNOSTICS_USER_DATA) {
+  // The probe always uses a throwaway profile so startup measurement cannot open a user's data.
+  app.setPath('userData', resolve(process.env.CYS_DIAGNOSTICS_USER_DATA));
+}
 
 // Catch and log any unhandled rejections to prevent silent main-process exits
 process.on('unhandledRejection', reason => {
+  recordDiagnosticsError('Unhandled rejection', reason);
   console.error('[main] Unhandled rejection:', reason);
 });
 process.on('uncaughtException', error => {
+  recordDiagnosticsError('Uncaught exception', error);
   console.error('[main] Uncaught exception:', error);
 });
 
@@ -37,13 +48,16 @@ if (!isSingleInstance) {
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let quitting = false;
+let browserBridge: BrowserBridgeService | undefined;
 const windows = new Set<BrowserWindow>();
 
 function broadcast(channel: string, payload?: unknown) {
+  if (channel === 'dashboard:updated') browserBridge?.notifyRulesChanged();
   for (const win of windows) if (!win.isDestroyed()) win.webContents.send(channel, payload);
 }
 
 const storage = new Storage();
+markStartupPhase('databaseInitialized');
 const settings = new SettingsService(storage);
 const p1 = new P1Service(storage.raw);
 const productivity = new ProductivityService(storage);
@@ -83,7 +97,8 @@ const workspace = new WorkspaceService(storage, focus, settings, companion, brea
 const p2 = new P2Service(storage.raw, {
   encrypt: value => { if (!safeStorage.isEncryptionAvailable()) throw new Error('Secure credential storage is unavailable.'); return safeStorage.encryptString(value).toString('base64'); },
   decrypt: value => { if (!safeStorage.isEncryptionAvailable()) throw new Error('Secure credential storage is unavailable.'); return safeStorage.decryptString(Buffer.from(value, 'base64')); }
-}, storage);
+}, storage, { workspace, p1 });
+markStartupPhase('servicesInitialized');
 
 p2.setContextProvider(async () => {
   const profile = productivity.getProfile();
@@ -176,6 +191,7 @@ const activity = new ActivityService(storage, settings, focus, (appName, message
   notify('A gentle nudge', message, { isCritical: false });
   broadcast('dashboard:updated');
 }, () => broadcast('dashboard:updated'), (kind, message) => companion.emit(kind, message), () => productivity.getProfile());
+activity.setProtectionEvaluator((appName, windowTitle) => p2.evaluateAppEnforcement(appName, windowTitle, true));
 const recovery = new RecoveryService(
   productivity, focus, companion, () => broadcast('dashboard:updated'),
   minutes => activity.snoozeDistractions(minutes),
@@ -185,9 +201,11 @@ monitor = new MonitorService(sample => activity.sample(sample), status => {
   broadcast('monitor:status', status);
   broadcast('dashboard:updated');
 });
-const browserBridge = new BrowserBridgeService(p2, settings, broadcast, 47831);
-const readiness = new ReadinessService(storage, settings, monitor, p2, 47831, isSingleInstance, () => browserBridge.getStatus());
+browserBridge = new BrowserBridgeService(p2, settings, broadcast, 47831);
+const readiness = new ReadinessService(storage, settings, monitor, p2, 47831, isSingleInstance, () => browserBridge!.getStatus(), mainModuleStartedAt);
 registerIpc({ storage, focus, breaks, activity, settings, monitor, companion, milestones, workspace, productivity, recovery, routines, p1, p2, readiness, browserBridge }, broadcast);
+readiness.setStartupPhaseProvider(() => ({ ...startupPhases }));
+markStartupPhase('ipcRegistered');
 
 function createMainWindow() {
   mainWindow = new BrowserWindow({
@@ -197,6 +215,7 @@ function createMainWindow() {
     webPreferences: { preload: join(__dirname, '../preload/index.js'), contextIsolation: true, nodeIntegration: false, sandbox: true }
   });
   windows.add(mainWindow);
+  markStartupPhase('windowCreated');
   mainWindow.on('closed', () => { if (mainWindow) windows.delete(mainWindow); mainWindow = null; });
   mainWindow.webContents.setWindowOpenHandler(({ url }) => { if (url.startsWith('https://')) void shell.openExternal(url); return { action: 'deny' }; });
   mainWindow.webContents.on('will-navigate', (event, url) => { if (!url.startsWith('file://') && !url.startsWith(process.env.ELECTRON_RENDERER_URL ?? 'http://localhost:5173')) event.preventDefault(); });
@@ -215,7 +234,7 @@ function createMainWindow() {
   });
   if (process.env.ELECTRON_RENDERER_URL) void mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL);
   else void mainWindow.loadFile(join(__dirname, '../renderer/index.html'));
-  mainWindow.once('ready-to-show', () => mainWindow?.show());
+  mainWindow.once('ready-to-show', () => { markStartupPhase('windowReady'); readiness.markWindowReady(); if (!performanceProbe) mainWindow?.show(); });
   mainWindow.on('close', event => { if (!quitting && process.platform === 'win32') { event.preventDefault(); mainWindow?.hide(); } });
 }
 
@@ -237,8 +256,16 @@ let focusCheckpoint: NodeJS.Timeout | null = null;
 let automationCheckpoint: NodeJS.Timeout | null = null;
 let calendarCheckpoint: NodeJS.Timeout | null = null;
 let ritualCheckpoint: NodeJS.Timeout | null = null;
+let backupCheckpoint: NodeJS.Timeout | null = null;
+let protectionCheckpoint: NodeJS.Timeout | null = null;
+let diagnosticsCheckpoint: NodeJS.Timeout | null = null;
 let calendarSyncRunning = false;
+readiness.setSchedulerStatusProvider(() => ({
+  focus: Boolean(focusCheckpoint), automations: Boolean(automationCheckpoint), calendarSync: Boolean(calendarCheckpoint),
+  routines: Boolean(ritualCheckpoint), backups: Boolean(backupCheckpoint), protection: Boolean(protectionCheckpoint)
+}));
 app.whenReady().then(() => {
+  markStartupPhase('electronReady');
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
     callback({
       responseHeaders: {
@@ -259,7 +286,18 @@ app.whenReady().then(() => {
   });
 
   createMainWindow();
-  void browserBridge.start();
+  readiness.sampleRuntimeMetrics();
+  diagnosticsCheckpoint = setInterval(() => readiness.sampleRuntimeMetrics(), 15000);
+  diagnosticsCheckpoint.unref();
+  if (!performanceProbe) void browserBridge.start();
+  const runScheduledBackup = () => {
+    void storage.createScheduledBackupIfDue().then(result => {
+      if (result) console.info(`[backup] Scheduled local backup created: ${result.fileName}`);
+    }).catch(error => console.warn('[backup] Scheduled local backup failed:', error));
+  };
+  runScheduledBackup();
+  backupCheckpoint = setInterval(runScheduledBackup, 60 * 60_000);
+  backupCheckpoint.unref();
   const syncCalendars = async () => {
     if (calendarSyncRunning) return;
     calendarSyncRunning = true;
@@ -278,6 +316,8 @@ app.whenReady().then(() => {
   automationCheckpoint.unref();
   focusCheckpoint = setInterval(() => { try { focus.checkpoint(); focus.checkDeadline(); breaks.checkpoint(); breaks.checkDeadline(); } catch (error) { console.warn('Could not checkpoint focus session:', error); } }, 10000);
   focusCheckpoint.unref();
+  protectionCheckpoint = setInterval(() => browserBridge?.notifyRulesChanged(), 10000);
+  protectionCheckpoint.unref();
 
   const pollDueRituals = () => {
     try {
@@ -314,7 +354,7 @@ app.whenReady().then(() => {
   ritualCheckpoint = setInterval(pollDueRituals, 60_000);
   ritualCheckpoint.unref();
 
-  if (process.platform === 'win32') createTray();
+  if (process.platform === 'win32' && !performanceProbe) createTray();
   const activeCustomization = p2.getActiveCustomization();
   if (activeCustomization) {
     try {
@@ -332,7 +372,7 @@ app.whenReady().then(() => {
     if (run?.preset_id) companion.setWorkspaceMode(workspace.getConfig(run.preset_id).scoutMode);
   }
   if (config.trackingEnabled) monitor.start(config.captureWindowTitles);
-  if (config.showCompanion) companion.open();
+  if (config.showCompanion && !performanceProbe) companion.open();
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createMainWindow(); else mainWindow?.show(); });
 });
 
@@ -356,6 +396,9 @@ app.on('before-quit', () => {
   if (automationCheckpoint) clearInterval(automationCheckpoint);
   if (calendarCheckpoint) clearInterval(calendarCheckpoint);
   if (ritualCheckpoint) clearInterval(ritualCheckpoint);
+  if (backupCheckpoint) clearInterval(backupCheckpoint);
+  if (protectionCheckpoint) clearInterval(protectionCheckpoint);
+  if (diagnosticsCheckpoint) clearInterval(diagnosticsCheckpoint);
   void browserBridge.stop();
   try { if (focus.current()?.status === 'running') focus.pause(); if (breaks.current()?.status === 'running') breaks.pause(); } catch (error) { console.warn('Could not pause sessions before quit:', error); }
   monitor?.stop();

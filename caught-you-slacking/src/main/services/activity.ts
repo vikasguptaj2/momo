@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { ActivitySample, AppCategory, DailyReport, UserProfile } from '../../shared/types.js';
+import type { ActivitySample, AppCategory, AppEnforcementResult, DailyReport, UserProfile } from '../../shared/types.js';
 import type { Storage } from '../database/storage.js';
 import type { SettingsService } from './settings.js';
 import type { FocusService } from './focus.js';
@@ -21,6 +21,7 @@ export class ActivityService {
   private lastFocusSessionId: string | null = null;
   private lastWorkspaceRunId: string | null = null;
   private ignoredDistractionApp: string | null = null;
+  private evaluateProtectionApp?: (appName: string, windowTitle: string) => AppEnforcementResult;
   private idleStartedAt: string | null = null;
   private lastIdleFlushMs = 0;
 
@@ -33,6 +34,10 @@ export class ActivityService {
     private onCompanion: (kind: 'idle' | 'welcome' | 'productive', message: string) => void,
     private getProfile?: () => UserProfile
   ) {}
+
+  setProtectionEvaluator(evaluator: (appName: string, windowTitle: string) => AppEnforcementResult) {
+    this.evaluateProtectionApp = evaluator;
+  }
 
   snoozeDistractions(minutes = 10) {
     const safeMinutes = Math.max(1, Math.min(60, Math.floor(minutes)));
@@ -92,15 +97,6 @@ export class ActivityService {
       }
     }
 
-    let protectedApplications: Array<{ pattern: string }> = [];
-    try {
-      protectedApplications = this.storage.raw.prepare(`SELECT r.pattern FROM p2_protection_rules r JOIN p2_protection_profiles p ON p.id=r.profile_id WHERE p.enabled=1 AND r.entity_type='application' AND r.action='warn'`).all() as Array<{pattern:string}>;
-    } catch {
-      protectedApplications = [];
-    }
-    const isProtectedApp = protectedApplications.some(rule => normalizeProcessName(rule.pattern) === processName);
-    const explicitProtectionWarning = isProtectedApp && !inQuietHours && !this.distraction.isSnoozed(nowMs) && this.ignoredDistractionApp !== processName;
-
     const previousMs = this.lastSampleMs;
     const previousApp = this.lastApp;
     const previousWasIdle = this.wasIdle;
@@ -114,6 +110,13 @@ export class ActivityService {
     const sessionChanged = this.lastFocusSessionId !== activeSessionId;
     const workspaceChanged = this.lastWorkspaceRunId !== activeWorkspaceRunId;
     const contextChanged = appChanged || sessionChanged || workspaceChanged;
+    let protectionResult: AppEnforcementResult | null = null;
+    if (this.evaluateProtectionApp && currentFocus?.status === 'running' && appChanged && !idle && !inQuietHours && !this.distraction.isSnoozed(nowMs) && this.ignoredDistractionApp !== processName) {
+      try {
+        protectionResult = this.evaluateProtectionApp(processName, settings.captureWindowTitles ? sample.windowTitle : '');
+      } catch {}
+    }
+    const explicitProtectionWarning = Boolean(protectionResult && ['warn', 'prompt', 'block'].includes(protectionResult.action));
 
     // Drop duplicate or non-monotonic samples for the same process and context to avoid double-counting
     if (previousMs !== null && nowMs <= previousMs && !contextChanged && !idleChanged) {
@@ -198,7 +201,9 @@ export class ActivityService {
       inQuietHours
     });
     if (explicitProtectionWarning && currentFocus?.status === 'running' && appChanged && !idle) {
-      const message = `${processName.replace(/\.exe$/i, '')} is on your active focus-protection warning list.`;
+      const message = protectionResult?.action === 'warn'
+        ? `${processName.replace(/\.exe$/i, '')} is on your focus-protection reminder list.`
+        : `${processName.replace(/\.exe$/i, '')} matches a focus-protection rule. The app stays open; switch away if that supports your goal.`;
       this.storage.raw.prepare('INSERT INTO distraction_events (id, app_name, created_at, focus_session_id, message) VALUES (?, ?, ?, ?, ?)')
         .run(randomUUID(), processName, sample.timestamp, currentFocus.id, message);
       this.onDistraction(processName, message);

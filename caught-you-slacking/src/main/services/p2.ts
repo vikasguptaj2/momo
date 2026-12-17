@@ -1,4 +1,6 @@
 import type Database from 'better-sqlite3';
+import type { WorkspaceService } from './workspace.js';
+import type { P1Service } from './p1.js';
 import { randomBytes, createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { access, stat } from 'node:fs/promises';
@@ -21,7 +23,7 @@ import {
   AUTOMATION_RUNTIME_DISCLAIMER,
   type P2ConditionContext
 } from '../engines/workflow_engine.js';
-import { isValidIanaTimezone } from '../../shared/schedule.js';
+import { getZonedDayRange, isValidIanaTimezone } from '../../shared/schedule.js';
 import {
   parseGoogleEvent,
   parseMicrosoftEvent,
@@ -107,6 +109,14 @@ import {
   importCustomizationPackage,
   DEFAULT_CUSTOMIZATION_CONFIG
 } from '../engines/customization_engine.js';
+import {
+  DEFAULT_DASHBOARD_LAYOUT,
+  getRoleCustomizationPreset,
+  toCustomizationInput,
+  validateDashboardLayout,
+  type DashboardLayoutItem,
+  type RoleCustomizationPresetId
+} from '../../shared/customization_presets.js';
 
 type Provider = 'google' | 'microsoft';
 type Frequency = P2Frequency;
@@ -125,6 +135,8 @@ const assertBoolean = (value: unknown, label: string) => { if (typeof value !== 
 export class P2Service {
   private actionExecutor?: (action: P2WorkflowAction, stepName: string) => Promise<string>;
   private contextProvider?: () => Promise<P2ConditionContext> | P2ConditionContext;
+  private stagedRestorePreview: StagedRestoreResult | null = null;
+  private pendingRolePresetPreview: { id: RoleCustomizationPresetId; at: number } | null = null;
 
   setActionExecutor(executor: (action: P2WorkflowAction, stepName: string) => Promise<string>) {
     this.actionExecutor = executor;
@@ -138,7 +150,7 @@ export class P2Service {
     this.storage = storage;
   }
 
-  constructor(private db: Database.Database, private vault: Encryptor, private storage?: Storage) {
+  constructor(private db: Database.Database, private vault: Encryptor, private storage?: Storage, private roleStarterServices?: { workspace: Pick<WorkspaceService, 'ensureRoleStarterPreset'>; p1: Pick<P1Service, 'ensureRoleStarterRitual'> }) {
     db.exec(`
       CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active', color TEXT NOT NULL DEFAULT '#D6A84B', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', project_id TEXT, status TEXT NOT NULL DEFAULT 'todo', priority TEXT NOT NULL DEFAULT 'medium', estimated_minutes INTEGER, due_at TEXT, parent_task_id TEXT, sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, completed_at TEXT);
@@ -370,6 +382,8 @@ export class P2Service {
       calendarSources: this.db.prepare('SELECT * FROM p2_calendar_sources ORDER BY provider, is_primary DESC, name').all(),
       customizationProfiles: this.db.prepare('SELECT * FROM p2_customization_profiles ORDER BY name').all(),
       activeCustomization: this.getActiveCustomization(),
+      dashboardLayout: this.getDashboardLayout(),
+      customizationUndoAvailable: Boolean(this.db.prepare("SELECT 1 FROM p2_config WHERE key='previous_customization_id'").get()),
       totals: { automations:count('SELECT COUNT(*) n FROM p2_automations'), websiteRules:count('SELECT COUNT(*) n FROM p2_website_rules'), browserEvents:count('SELECT COUNT(*) n FROM p2_browser_events') }
     };
   }
@@ -1562,7 +1576,8 @@ export class P2Service {
       throw new Error('Emergency override requires explicit acknowledgement.');
     }
     const safeReason = safeText(reason, 300, 'emergency override reason');
-    const overrideUntil = new Date(Date.now() + Math.max(5, Math.min(180, durationMinutes)) * 60000).toISOString();
+    const safeDuration = Number.isFinite(durationMinutes) ? Math.max(5, Math.min(180, Math.floor(durationMinutes))) : 30;
+    const overrideUntil = new Date(Date.now() + safeDuration * 60000).toISOString();
     this.db.prepare("INSERT INTO p2_config(key, value) VALUES('protection_emergency_override', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
       .run(JSON.stringify({ overrideUntil, reason: safeReason, createdAt: iso() }));
     this.logProtectionEvent({
@@ -1574,6 +1589,16 @@ export class P2Service {
       details: { durationMinutes, overrideUntil }
     });
     return { isOverridden: true, overrideUntil, reason: safeReason };
+  }
+
+  async requestEmergencyOverride(reason: string, acknowledged: boolean, durationMinutes = 30) {
+    if (!acknowledged) throw new Error('Emergency override requires explicit acknowledgement.');
+    const safeReason = safeText(reason, 300, 'emergency override reason');
+    const state = this.getProtectionState();
+    if (state.activeProfile?.strict_mode_enabled) {
+      await new Promise<void>(resolveDelay => setTimeout(resolveDelay, 5000));
+    }
+    return this.emergencyOverride(safeReason, true, durationMinutes);
   }
 
   clearEmergencyOverride() {
@@ -1741,10 +1766,10 @@ export class P2Service {
       this.logProtectionEvent({
         profileId: state.activeProfile?.id ?? null,
         profileName: state.activeProfile?.name ?? 'None',
-        eventType: result.action === 'block' ? 'block' : (result.action === 'verification_failed' ? 'verification_failed' : 'warn'),
+        eventType: result.action === 'verification_failed' ? 'verification_failed' : 'warn',
         targetType: 'application',
         targetName: appName,
-        actionTaken: result.action === 'block' ? 'blocked' : (result.action === 'prompt' ? 'prompted' : 'warned'),
+        actionTaken: result.action === 'prompt' || result.action === 'block' ? 'prompted' : 'warned',
         ruleReason: result.reason,
         details: { windowTitle, safeHandlingNotice: result.safeHandlingNotice }
       });
@@ -1785,7 +1810,8 @@ export class P2Service {
     const breakOverrideActive = Boolean(breakSession);
 
     // Active focus session and workspace
-    const focus = this.db.prepare("SELECT id, workspace_run_id FROM focus_sessions WHERE status IN ('running','paused') ORDER BY started_at DESC LIMIT 1").get() as { id: string; workspace_run_id: string | null } | undefined;
+    const focus = this.db.prepare("SELECT id, workspace_run_id, status FROM focus_sessions WHERE status IN ('running','paused') ORDER BY started_at DESC LIMIT 1").get() as { id: string; workspace_run_id: string | null; status: string } | undefined;
+    const focusEnforcementActive = focus?.status === 'running' && !breakOverrideActive;
     const workspaceId = focus?.workspace_run_id
       ? (this.db.prepare('SELECT preset_id FROM workspace_runs WHERE id=?').get(focus.workspace_run_id) as { preset_id: string | null } | undefined)?.preset_id ?? null
       : null;
@@ -1820,7 +1846,7 @@ export class P2Service {
     for (const r of rawWebsiteRules) if (!effectiveWebRules.has(r.domain)) effectiveWebRules.set(r.domain, r);
 
     let blocks: string[] = [];
-    if (activeProfile && (activeProfile.mode === 'block-websites' || activeProfile.mode === 'strict')) {
+    if (focusEnforcementActive && activeProfile && (activeProfile.mode === 'block-websites' || activeProfile.mode === 'strict')) {
       blocks = [...effectiveWebRules.values()].filter(r => r.action === 'block').map(r => r.domain);
       const extraProfileRules = rules.filter(r => r.profile_id === activeProfile?.id && r.entity_type === 'website' && r.action === 'block');
       blocks = [...new Set([...blocks, ...extraProfileRules.map(r => this.normalizeDomain(r.pattern))])];
@@ -1845,7 +1871,7 @@ export class P2Service {
       exceptions,
       profileName: activeProfile?.name ?? 'Focus Protection',
       reason: activeProfile ? `Blocked by profile "${activeProfile.name}"` : 'Website restriction active',
-      isPaused,
+      isPaused: isPaused || !focusEnforcementActive,
       isOverridden
     });
 
@@ -2184,6 +2210,70 @@ export class P2Service {
     };
   }
 
+  getDashboardLayout(): DashboardLayoutItem[] {
+    const active = this.getActiveCustomization();
+    if (active?.config.dashboardLayout) {
+      try { return validateDashboardLayout(active.config.dashboardLayout); } catch { /* recover to saved layout below */ }
+    }
+    const saved = this.db.prepare("SELECT value FROM p2_config WHERE key='dashboard_layout'").get() as { value: string } | undefined;
+    if (!saved) return structuredClone(DEFAULT_DASHBOARD_LAYOUT);
+    try { return validateDashboardLayout(JSON.parse(saved.value)); } catch { return structuredClone(DEFAULT_DASHBOARD_LAYOUT); }
+  }
+
+  saveDashboardLayout(value: unknown): DashboardLayoutItem[] {
+    const layout = validateDashboardLayout(value);
+    const persist = this.db.transaction(() => {
+      this.db.prepare("INSERT INTO p2_config(key,value) VALUES('dashboard_layout',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(JSON.stringify(layout));
+      const active = this.getActiveCustomization();
+      if (active) this.saveCustomization({ id: active.id, name: active.name, ...active.config, dashboardLayout: layout });
+    });
+    persist();
+    return layout;
+  }
+
+  previewRoleCustomizationPreset(id: string) {
+    const preset = getRoleCustomizationPreset(id);
+    const preview = this.previewCustomization(toCustomizationInput(preset));
+    this.pendingRolePresetPreview = { id: preset.id, at: Date.now() };
+    return { preset, preview };
+  }
+
+  applyRoleCustomizationPreset(id: string): P2CustomizationProfile {
+    const preset = getRoleCustomizationPreset(id);
+    if (this.pendingRolePresetPreview?.id !== preset.id || Date.now() - this.pendingRolePresetPreview.at > 5 * 60_000) {
+      throw new Error('Preview this role preset before applying it.');
+    }
+    const active = this.getActiveCustomization();
+    const apply = this.db.transaction(() => {
+      this.db.prepare("INSERT INTO p2_config(key,value) VALUES('previous_customization_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        .run(active?.id ?? '');
+      const profile = this.saveCustomization({ ...toCustomizationInput(preset), dashboardLayout: this.getDashboardLayout() });
+      this.activateCustomization(profile.id);
+      if (this.roleStarterServices) {
+        this.roleStarterServices.workspace.ensureRoleStarterPreset(preset.id, preset.name, preset.workspaceKind, preset.focusMinutes, preset.breakMinutes, preset.id === 'writer-designer' ? 'playful' : 'quiet');
+        this.roleStarterServices.p1.ensureRoleStarterRitual(preset.id, preset.name, preset.ritualSuggestions);
+      }
+      return profile;
+    });
+    const profile = apply();
+    this.pendingRolePresetPreview = null;
+    return profile;
+  }
+
+  undoCustomizationPreset(): P2CustomizationProfile | null {
+    const previous = this.db.prepare("SELECT value FROM p2_config WHERE key='previous_customization_id'").get() as { value: string } | undefined;
+    if (!previous) throw new Error('There is no role preset change to undo.');
+    const restore = this.db.transaction(() => {
+      this.db.prepare("DELETE FROM p2_config WHERE key='previous_customization_id'").run();
+      if (!previous.value) {
+        this.db.prepare("DELETE FROM p2_config WHERE key='active_customization_id'").run();
+        return null;
+      }
+      return this.activateCustomization(previous.value);
+    });
+    return restore();
+  }
+
   activateCustomization(id: string): P2CustomizationProfile {
     const row = this.db.prepare('SELECT id, name, config_json, created_at, updated_at FROM p2_customization_profiles WHERE id=?').get(id) as { id: string; name: string; config_json: string; created_at: string; updated_at: string } | undefined;
     if (!row) throw new Error('Personalization profile not found.');
@@ -2352,15 +2442,37 @@ export class P2Service {
     let since: string;
     let to: string;
 
+    let timezone = 'UTC';
+    try {
+      const prof = this.db.prepare('SELECT timezone FROM user_profile LIMIT 1').get() as { timezone?: string } | undefined;
+      if (prof?.timezone && isValidIanaTimezone(prof.timezone)) timezone = prof.timezone;
+    } catch {}
+
     if (typeof options === 'number') {
       span = Math.max(1, Math.min(365, Math.floor(options)));
       to = iso();
       since = new Date(Date.now() - span * 86400000).toISOString();
     } else if (options && typeof options === 'object') {
       if (options.startDate && options.endDate) {
-        since = new Date(options.startDate).toISOString();
-        to = new Date(options.endDate).toISOString();
-        span = Math.max(1, Math.round((new Date(to).getTime() - new Date(since).getTime()) / 86400000));
+        const startIsDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(options.startDate);
+        const endIsDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(options.endDate);
+        if (startIsDateOnly && endIsDateOnly) {
+          const start = getZonedDayRange(options.startDate, timezone);
+          const end = getZonedDayRange(options.endDate, timezone);
+          const startMs = Date.parse(start.startIso);
+          const endExclusiveMs = Date.parse(end.endIso);
+          if (!Number.isFinite(startMs) || !Number.isFinite(endExclusiveMs) || endExclusiveMs <= startMs) {
+            throw new Error('Invalid analytics date range.');
+          }
+          since = start.startIso;
+          // SQL filters are inclusive; use the last millisecond of the selected local day.
+          to = new Date(endExclusiveMs - 1).toISOString();
+          span = Math.max(1, Math.round((endExclusiveMs - startMs) / 86400000));
+        } else {
+          since = new Date(options.startDate).toISOString();
+          to = new Date(options.endDate).toISOString();
+          span = Math.max(1, Math.round((new Date(to).getTime() - new Date(since).getTime()) / 86400000));
+        }
       } else {
         span = Math.max(1, Math.min(365, Math.floor(options.days ?? 7)));
         to = iso();
@@ -2374,12 +2486,6 @@ export class P2Service {
 
     const prevTo = since;
     const prevSince = new Date(new Date(since).getTime() - span * 86400000).toISOString();
-
-    let timezone = 'UTC';
-    try {
-      const prof = this.db.prepare('SELECT timezone FROM user_profile LIMIT 1').get() as { timezone?: string } | undefined;
-      if (prof?.timezone && isValidIanaTimezone(prof.timezone)) timezone = prof.timezone;
-    } catch {}
 
     const rawFocus = this.db.prepare(
       `SELECT id, task_id, task_title, started_at, ended_at, planned_minutes, accumulated_seconds, status, workspace_run_id
@@ -2398,13 +2504,15 @@ export class P2Service {
     ).all() as RawTask[];
 
     const rawActivitySegments = this.db.prepare(
-      `SELECT app_name, category, started_at, duration_seconds
-       FROM activity_segments WHERE started_at >= ? AND started_at <= ? ORDER BY started_at ASC`
+      `SELECT app_name, category, SUM(duration_seconds) AS duration_seconds
+       FROM activity_segments WHERE started_at >= ? AND started_at <= ?
+       GROUP BY app_name, category`
     ).all(since, to) as RawActivitySegment[];
 
     const rawBrowserEvents = this.db.prepare(
-      `SELECT domain, category, started_at, duration_seconds, COALESCE(browser, 'chrome') as browser
-       FROM p2_browser_events WHERE started_at >= ? AND started_at <= ? ORDER BY started_at ASC`
+      `SELECT domain, category, SUM(duration_seconds) AS duration_seconds, COALESCE(browser, 'chrome') AS browser
+       FROM p2_browser_events WHERE started_at >= ? AND started_at <= ?
+       GROUP BY domain, category, browser`
     ).all(since, to) as RawBrowserEvent[];
 
     const rawWorkspaceRuns = this.db.prepare(
@@ -2710,9 +2818,9 @@ export class P2Service {
       pkg.recordCounts['p2_calendar_connections'] = sanitized.length;
     } catch {}
 
-    // Include config without sensitive pairing token
+    // Exclude pairing credentials and transient OAuth state (including the PKCE verifier).
     try {
-      const configs = this.db.prepare("SELECT key, value FROM p2_config WHERE key NOT IN ('browser_pairing_token', 'secret_token')").all() as Array<{ key: string; value: string }>;
+      const configs = this.db.prepare("SELECT key, value FROM p2_config WHERE key NOT IN ('browser_pairing_token', 'secret_token') AND key NOT LIKE 'oauth_%'").all() as Array<{ key: string; value: string }>;
       pkg.tables['p2_config'] = configs;
       pkg.recordCounts['p2_config'] = configs.length;
     } catch {}
@@ -2997,12 +3105,46 @@ export class P2Service {
   }
 
   stageDatabaseRestore(filePath: string): StagedRestoreResult {
-    if (this.storage) return this.storage.stageRestore(filePath);
+    if (this.storage) {
+      const active = this.db.prepare(`
+        SELECT
+          EXISTS(SELECT 1 FROM focus_sessions WHERE status IN ('running','paused')) OR
+          EXISTS(SELECT 1 FROM break_sessions WHERE status IN ('running','paused')) OR
+          EXISTS(SELECT 1 FROM routine_runs WHERE status IN ('running','paused')) AS has_active_work
+      `).get() as { has_active_work: number };
+      if (active.has_active_work) {
+        throw new Error('Finish or end active focus, break, and routine sessions before staging a database restore.');
+      }
+      this.stagedRestorePreview = this.storage.stageRestore(filePath);
+      return this.stagedRestorePreview;
+    }
     throw new Error('Database storage service is not available for restore.');
   }
 
+  confirmStagedDatabaseRestore(): StagedRestoreResult {
+    if (!this.storage || !this.stagedRestorePreview?.requiresConfirmation) {
+      throw new Error('Review a valid backup and its table counts before confirming restore.');
+    }
+    const active = this.db.prepare(`
+      SELECT
+        EXISTS(SELECT 1 FROM focus_sessions WHERE status IN ('running','paused')) OR
+        EXISTS(SELECT 1 FROM break_sessions WHERE status IN ('running','paused')) OR
+        EXISTS(SELECT 1 FROM routine_runs WHERE status IN ('running','paused')) AS has_active_work
+    `).get() as { has_active_work: number };
+    if (active.has_active_work) {
+      throw new Error('Finish or end active focus, break, and routine sessions before confirming a database restore.');
+    }
+    const preview = this.stagedRestorePreview;
+    const confirmed = this.storage.confirmRestore(preview.stagedPath);
+    this.stagedRestorePreview = null;
+    return { ...preview, ...confirmed, sourcePath: preview.sourcePath, recordCounts: preview.recordCounts };
+  }
+
   cancelStagedRestore(): boolean {
-    if (this.storage) return this.storage.cancelStagedRestore();
+    if (this.storage) {
+      this.stagedRestorePreview = null;
+      return this.storage.cancelStagedRestore();
+    }
     return false;
   }
 }

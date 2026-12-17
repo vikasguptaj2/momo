@@ -124,7 +124,7 @@ describe('P0.0 Foundation, Lifecycle, Database & Windows Reliability', () => {
       expect(report).toContain('Activity Tracking: DISABLED (Default)');
       expect(report).toContain('Window Title Capture: DISABLED (Default Privacy Mode)');
       expect(report).toContain('Extension Paired: Awaiting Setup');
-      expect(report).toContain('This diagnostic report contains zero personal data');
+      expect(report).toContain('This diagnostic report contains no task or journal text, window titles, browser domains, OAuth tokens, or absolute local paths.');
     });
   });
 

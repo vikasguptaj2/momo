@@ -1,11 +1,13 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import WorkspacePage from './WorkspacePage.js';
 import P1Page from './P1Page.js';
 import P2Page from './P2Page.js';
-import { Workflow, Activity, ArrowUpRight, BarChart3, Check, CheckCircle2, ChevronRight, CircleHelp, Clock3, Coffee, Focus, Heart, Home, Monitor, MoreHorizontal, Pause, Play, Plus, Settings, ShieldCheck, Sparkles, PawPrint, Trophy, Trash2, X, Code2, UserRound, ListChecks, Download, Copy, AlertTriangle } from 'lucide-react';
+import { Workflow, Activity, ArrowUpRight, BarChart3, Check, CheckCircle2, ChevronRight, CircleHelp, Clock3, Coffee, Focus, Heart, Home, Monitor, MoreHorizontal, Pause, Play, Plus, Settings, ShieldCheck, Sparkles, PawPrint, Trophy, Trash2, X, Code2, UserRound, ListChecks, Download, Copy, AlertTriangle, Eye } from 'lucide-react';
 import type { AppCategory, AppRule, DashboardData, DailyReport, UserSettings, ReflectionOutcome, DeleteHistoryOptions, HistoryDeletionCategory } from '../shared/types.js';
 import { MissionsPage, OnboardingPage, ProfilePage, ScoutPage, RoutinesPage } from './P0Pages.js';
 import { AriaLiveRegion, announce, useKeyboardShortcuts, KeyboardShortcutsModal } from './accessibility.js';
+import { DEFAULT_DASHBOARD_LAYOUT, type DashboardWidgetId } from '../shared/customization_presets.js';
+import { applyThemePreferences } from './theme_preferences.js';
 
 type Page = 'overview' | 'missions' | 'routines' | 'focus' | 'workspaces' | 'scout' | 'activity' | 'reports' | 'apps' | 'profile' | 'settings' | 'p1' | 'p2';
 const NAV: Array<{ id: Page; label: string; icon: typeof Home }> = [
@@ -30,11 +32,16 @@ export default function App() {
   const [report, setReport] = useState<DailyReport | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const interactiveReported = useRef(false);
   const refresh = useCallback(async () => {
     try {
       const [dashboard, prefs] = await Promise.all([window.cys.getDashboard(), window.cys.getSettings()]);
       setData(dashboard);
       setSettings(prefs);
+      if (!interactiveReported.current) {
+        interactiveReported.current = true;
+        requestAnimationFrame(() => requestAnimationFrame(() => { void window.cys.markDiagnosticsInteractive(); }));
+      }
       if (dashboard?.profile) {
         if (!document.documentElement.dataset.focusMinutes) {
           document.documentElement.dataset.focusMinutes = String(dashboard.profile.defaultFocusMinutes || 25);
@@ -56,8 +63,10 @@ export default function App() {
     const off4 = window.cys.onNavigate(target => {
       if (NAV.some(item => item.id === target)) setPage(target as Page);
     });
-    const interval = window.setInterval(() => void refresh(), 5000);
-    return () => { off1(); off2(); off3(); off4(); window.clearInterval(interval); };
+    const refreshWhenVisible = () => { if (document.visibilityState === 'visible') void refresh(); };
+    const interval = window.setInterval(refreshWhenVisible, 15000);
+    document.addEventListener('visibilitychange', refreshWhenVisible);
+    return () => { off1(); off2(); off3(); off4(); window.clearInterval(interval); document.removeEventListener('visibilitychange', refreshWhenVisible); };
   }, [refresh]);
   const [showShortcuts, setShowShortcuts] = useState(false);
 
@@ -75,19 +84,12 @@ export default function App() {
         const p2Config = p2State?.activeCustomization?.config;
         const root = document.documentElement;
 
-        // Theme
-        const theme = p2Config?.theme ?? 'midnight';
-        root.dataset.cysTheme = String(theme);
+        applyThemePreferences((p2Config ?? {}) as Record<string, unknown>, Boolean(p1Prefs.highContrast));
 
         // Reduced motion (P1 preference, P2 config, or OS media query)
         const osReducedMotion = typeof window !== 'undefined' && window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)').matches : false;
         const isReducedMotion = Boolean(p1Prefs.reducedMotion || p2Config?.reducedMotion || osReducedMotion);
         root.dataset.cysReducedMotion = String(isReducedMotion);
-
-        // High contrast (P1 preference or OS media query)
-        const osHighContrast = typeof window !== 'undefined' && window.matchMedia ? (window.matchMedia('(forced-colors: active)').matches || window.matchMedia('(prefers-contrast: more)').matches) : false;
-        const isHighContrast = Boolean(p1Prefs.highContrast || osHighContrast);
-        root.dataset.cysHighContrast = String(isHighContrast);
 
         // Text scale (80% to 140%)
         const scaleVal = typeof p1Prefs.textScale === 'number' ? Math.max(80, Math.min(140, p1Prefs.textScale)) : 100;
@@ -107,25 +109,34 @@ export default function App() {
     if (typeof window !== 'undefined' && window.matchMedia) {
       const motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
       const contrastQuery = window.matchMedia('(prefers-contrast: more)');
+      const colorSchemeQuery = window.matchMedia('(prefers-color-scheme: dark)');
       const handler = () => void applyThemesAndA11y();
       motionQuery.addEventListener('change', handler);
       contrastQuery.addEventListener('change', handler);
+      colorSchemeQuery.addEventListener('change', handler);
       return () => {
         alive = false;
         motionQuery.removeEventListener('change', handler);
         contrastQuery.removeEventListener('change', handler);
+        colorSchemeQuery.removeEventListener('change', handler);
       };
     }
 
     return () => { alive = false; };
-  }, [data]);
+  }, []);
 
   const run = async (fn: () => Promise<unknown>) => { setBusy(true); setError(''); try { await fn(); await refresh(); } catch (e) { const msg = e instanceof Error ? e.message : 'Something went wrong.'; setError(msg); announce(`Error: ${msg}`, 'assertive'); } finally { setBusy(false); } };
   const session = data?.activeSession ?? null;
-  const [clockNow, setClockNow] = useState(Date.now());
-  useEffect(() => { const id = window.setInterval(() => setClockNow(Date.now()), 1000); return () => window.clearInterval(id); }, []);
-  const currentElapsed = session ? session.accumulatedSeconds + (session.status === 'running' && session.resumedAt ? Math.max(0, Math.floor((clockNow - new Date(session.resumedAt).getTime()) / 1000)) : 0) : 0;
   const activeBreak = data?.activeBreak ?? null;
+  const [clockNow, setClockNow] = useState(Date.now());
+  useEffect(() => {
+    const shouldTick = session?.status === 'running' || activeBreak?.status === 'running';
+    setClockNow(Date.now());
+    if (!shouldTick) return;
+    const id = window.setInterval(() => setClockNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [session?.status, session?.resumedAt, activeBreak?.status, activeBreak?.resumedAt]);
+  const currentElapsed = session ? session.accumulatedSeconds + (session.status === 'running' && session.resumedAt ? Math.max(0, Math.floor((clockNow - new Date(session.resumedAt).getTime()) / 1000)) : 0) : 0;
   const currentBreakElapsed = activeBreak ? activeBreak.accumulatedSeconds + (activeBreak.status === 'running' && activeBreak.resumedAt ? Math.max(0, Math.floor((clockNow - new Date(activeBreak.resumedAt).getTime()) / 1000)) : 0) : 0;
   const onPage = (next: Page) => { setPage(next); setError(''); };
 
@@ -315,20 +326,22 @@ function Overview({ data, session, elapsed, busy, onPage, run }: { data: Dashboa
   const [task, setTask] = useState('');
   const [minutes, setMinutes] = useState(50);
   const report = data.today;
+  const widgetContent: Record<DashboardWidgetId, React.ReactNode> = {
+    focus: <section className="focus-card"><div className="focus-card-top"><div className="eyebrow light">{session ? 'CURRENT FOCUS SESSION' : 'READY WHEN YOU ARE'}</div><span className="live-tag"><i/>{session?.status === 'running' ? 'IN SESSION' : session?.status === 'paused' ? 'PAUSED' : 'NO SESSION'}</span></div><div className="hero-title">{session ? session.taskTitle : 'What matters most\nto you right now?'}</div><p>{session ? 'Stay with this one thing. You are doing fine.' : 'Pick one intention. We will take it one step at a time.'}</p>
+      {session ? <div className="timer-row"><div className="timer-display">{clock(elapsed)}</div><div className="timer-actions">{session.status === 'running' ? <button className="button button-cream" onClick={() => void run(() => window.cys.pauseFocus())} disabled={busy}><Pause size={15}/> Pause</button> : <button className="button button-cream" onClick={() => void run(() => window.cys.resumeFocus())} disabled={busy}><Play size={15}/> Resume</button>}<button className="button button-outline-light" onClick={() => void run(() => window.cys.endFocus(true))} disabled={busy}><Check size={15}/> Finish</button></div></div> : <form className="quick-focus-form" onSubmit={e => { e.preventDefault(); if (task.trim()) void run(async () => { const saved = await window.cys.createTask({ title: task.trim() }); await window.cys.startFocus({ taskId: saved.id, taskTitle: saved.title, plannedMinutes: minutes }); setTask(''); }); }}><input value={task} onChange={e => setTask(e.target.value)} placeholder="e.g. Finish the landing page" aria-label="Focus intention"/><select value={minutes} onChange={e => setMinutes(Number(e.target.value))} aria-label="Focus duration"><option value={25}>25 min</option><option value={50}>50 min</option><option value={60}>60 min</option><option value={90}>90 min</option><option value={120}>2 hours</option></select><button className="button button-cream" disabled={busy || !task.trim()}><Play size={15}/> Start focus</button></form>}
+      <div className="focus-card-bottom"><span><Sparkles size={14}/> SMALL STEPS. REAL MOMENTUM.</span><button onClick={() => onPage('focus')}>Focus room <ArrowUpRight size={14}/></button></div></section>,
+    scout: <section className="companion-card-large scout-showcase"><div className="companion-card-head"><span>MEET YOUR ACCOUNTABILITY COMPANION</span><button onClick={() => void run(() => window.cys.openCompanion())} title="Open Scout's floating companion"><ArrowUpRight size={16}/></button></div><div className="scout-showcase-body"><div className="scout-portrait-wrap"><img className="scout-portrait" src="./assets/scout-hero.jpg" alt="Scout, your friendly accountability companion"/><span className="scout-paw-mark">🐾</span></div><div className="scout-intro"><div className="scout-name">Scout <span>YOUR SIDEKICK</span></div><strong>I'm rooting for you.</strong><p>I'll help you notice distractions, return to your intention and celebrate every bit of progress.</p><button className="scout-open-button" onClick={() => void run(() => window.cys.openCompanion())}>Open floating Scout <ArrowUpRight size={14}/></button></div></div><div className="buddy-status"><span><i/> HERE WITH YOU</span><span>✳ SUPPORTIVE · CURIOUS · ENCOURAGING</span></div></section>,
+    stats: <section className="dashboard-stats-widget"><div className="section-title-row"><div><div className="eyebrow">THE BIG PICTURE</div><h2>Your day, in a nutshell.</h2></div><button className="text-link" onClick={() => onPage('reports')}>Full report <ArrowUpRight size={15}/></button></div><div className="stats-grid"><StatCard icon={<Clock3 size={18}/>} label="FOREGROUND APP TIME" value={fmt(report.totalActiveSeconds)} note="Observed app foreground duration" tone="orange"/><StatCard icon={<Focus size={18}/>} label="FOCUS TIME" value={fmt(report.focusSeconds)} note={`${report.sessionCount} sessions today`} tone="green"/><StatCard icon={<Coffee size={18}/>} label="DISTRACTION TIME" value={fmt(report.distractingSeconds)} note="Based on your app rules" tone="pink"/><StatCard icon={<CheckCircle2 size={18}/>} label="PRODUCTIVE TIME" value={fmt(report.productiveSeconds)} note="Apps you marked productive" tone="violet"/></div></section>,
+    milestones: <section className="panel milestones-panel"><div className="panel-heading"><div><div className="eyebrow">SCOUT'S FIELD BADGES</div><h3>Little wins worth keeping.</h3></div><span className="milestone-count">{data.milestones.filter(m => m.achievedAt).length} / {data.milestones.length} earned</span></div><div className="milestone-grid">{data.milestones.map(m => <div className={`milestone-card ${m.achievedAt ? 'earned' : ''}`} key={m.code}><div className="milestone-icon"><Trophy size={17}/></div><div className="milestone-copy"><strong>{m.title}</strong><span>{m.description}</span><div className="milestone-progress"><i style={{ width: `${Math.min(100, Math.round(m.progress / m.target * 100))}%` }}/></div></div><b className="milestone-state">{m.achievedAt ? 'EARNED' : `${Math.round(m.progress / m.target * 100)}%`}</b></div>)}</div></section>,
+    activity: <section className="panel activity-panel"><div className="panel-heading"><div><div className="eyebrow">RECENTLY ACTIVE</div><h3>Your activity</h3></div><button className="more-link" onClick={() => onPage('activity')}>View all <ChevronRight size={14}/></button></div>{data.recentActivity.length ? <ActivityList items={data.recentActivity.slice(0, 4)}/> : <EmptyState icon={<Activity size={20}/>} title="Your activity will show up here" copy="Enable tracking and spend a little time on your computer."/>}</section>,
+    intentions: <section className="panel intention-panel"><div className="panel-heading"><div><div className="eyebrow">YOUR INTENTIONS</div><h3>Things to do</h3></div><button className="round-plus" onClick={() => onPage('focus')}><Plus size={17}/></button></div><div className="task-list">{data.tasks.filter(t => !t.completedAt).slice(0, 4).map(t => <div className="task-row" key={t.id}><span className="task-bullet"/><span>{t.title}</span><button onClick={() => void run(() => window.cys.completeTask(t.id))} title="Complete task"><Check size={14}/></button></div>)}{!data.tasks.some(t => !t.completedAt) && <div className="empty-task">No open intentions yet. Start with one small thing.</div>}</div><button className="add-task-link" onClick={() => onPage('focus')}><Plus size={14}/> Add an intention</button></section>
+  };
+  const layout = data.dashboardLayout ?? DEFAULT_DASHBOARD_LAYOUT;
   return <div className="page-content">
     <PageHeading eyebrow={`YOUR DAILY SPACE · ${new Intl.DateTimeFormat('en', { month: 'long', year: 'numeric' }).format(new Date()).toUpperCase()}`} title="Make today count." subtitle={`${dateLabel}. A little progress is still progress.`} action={<div className="date-chip"><span className="date-chip-dot"/> TODAY <b>{new Date().toLocaleDateString('en', { day: '2-digit' })}</b></div>}/>
     {!data.trackingEnabled && <div className="consent-banner"><div className="consent-icon"><ShieldCheck size={20}/></div><div><strong>Your focus, your boundaries.</strong><p>Activity tracking is off. Enable it when you're ready. Your activity stays local, and no keystrokes or screenshots are collected.</p></div><button className="button button-dark" onClick={() => void run(() => window.cys.setTracking(true))} disabled={busy}>Enable tracking <ChevronRight size={15}/></button></div>}
     {(!data.profile.currentGoal.trim() || data.profile.preferredName === 'Friend') && <div className="consent-banner profile-setup-banner"><div className="consent-icon"><Heart size={20}/></div><div><strong>Give Scout a little context.</strong><p>Set your preferred name, main goal and working hours. Scout uses these preferences to keep ambient interactions relevant.</p></div><button className="button button-dark" onClick={() => onPage('profile')}>Set up profile <ChevronRight size={15}/></button></div>}
-    <div className="hero-grid">
-      <section className="focus-card"><div className="focus-card-top"><div className="eyebrow light">{session ? 'CURRENT FOCUS SESSION' : 'READY WHEN YOU ARE'}</div><span className="live-tag"><i/>{session?.status === 'running' ? 'IN SESSION' : session?.status === 'paused' ? 'PAUSED' : 'NO SESSION'}</span></div><div className="hero-title">{session ? session.taskTitle : 'What matters most\nto you right now?'}</div><p>{session ? 'Stay with this one thing. You are doing fine.' : 'Pick one intention. We will take it one step at a time.'}</p>
-      {session ? <div className="timer-row"><div className="timer-display">{clock(elapsed)}</div><div className="timer-actions">{session.status === 'running' ? <button className="button button-cream" onClick={() => void run(() => window.cys.pauseFocus())} disabled={busy}><Pause size={15}/> Pause</button> : <button className="button button-cream" onClick={() => void run(() => window.cys.resumeFocus())} disabled={busy}><Play size={15}/> Resume</button>}<button className="button button-outline-light" onClick={() => void run(() => window.cys.endFocus(true))} disabled={busy}><Check size={15}/> Finish</button></div></div> : <form className="quick-focus-form" onSubmit={e => { e.preventDefault(); if (task.trim()) void run(async () => { const saved = await window.cys.createTask({ title: task.trim() }); await window.cys.startFocus({ taskId: saved.id, taskTitle: saved.title, plannedMinutes: minutes }); setTask(''); }); }}><input value={task} onChange={e => setTask(e.target.value)} placeholder="e.g. Finish the landing page" aria-label="Focus intention"/><select value={minutes} onChange={e => setMinutes(Number(e.target.value))} aria-label="Focus duration"><option value={25}>25 min</option><option value={50}>50 min</option><option value={60}>60 min</option><option value={90}>90 min</option><option value={120}>2 hours</option></select><button className="button button-cream" disabled={busy || !task.trim()}><Play size={15}/> Start focus</button></form>}
-      <div className="focus-card-bottom"><span><Sparkles size={14}/> SMALL STEPS. REAL MOMENTUM.</span><button onClick={() => onPage('focus')}>Focus room <ArrowUpRight size={14}/></button></div></section>
-      <section className="companion-card-large scout-showcase"><div className="companion-card-head"><span>MEET YOUR ACCOUNTABILITY COMPANION</span><button onClick={() => void run(() => window.cys.openCompanion())} title="Open Scout's floating companion"><ArrowUpRight size={16}/></button></div><div className="scout-showcase-body"><div className="scout-portrait-wrap"><img className="scout-portrait" src="./assets/scout-hero.jpg" alt="Scout, your friendly accountability companion"/><span className="scout-paw-mark">🐾</span></div><div className="scout-intro"><div className="scout-name">Scout <span>YOUR SIDEKICK</span></div><strong>I'm rooting for you.</strong><p>I'll help you notice distractions, return to your intention and celebrate every bit of progress.</p><button className="scout-open-button" onClick={() => void run(() => window.cys.openCompanion())}>Open floating Scout <ArrowUpRight size={14}/></button></div></div><div className="buddy-status"><span><i/> HERE WITH YOU</span><span>✳ SUPPORTIVE · CURIOUS · ENCOURAGING</span></div></section>
-    </div>
-    <div className="section-title-row"><div><div className="eyebrow">THE BIG PICTURE</div><h2>Your day, in a nutshell.</h2></div><button className="text-link" onClick={() => onPage('reports')}>Full report <ArrowUpRight size={15}/></button></div>
-    <div className="stats-grid"><StatCard icon={<Clock3 size={18}/>} label="FOREGROUND APP TIME" value={fmt(report.totalActiveSeconds)} note="Observed app foreground duration" tone="orange"/><StatCard icon={<Focus size={18}/>} label="FOCUS TIME" value={fmt(report.focusSeconds)} note={`${report.sessionCount} sessions today`} tone="green"/><StatCard icon={<Coffee size={18}/>} label="DISTRACTION TIME" value={fmt(report.distractingSeconds)} note="Based on your app rules" tone="pink"/><StatCard icon={<CheckCircle2 size={18}/>} label="PRODUCTIVE TIME" value={fmt(report.productiveSeconds)} note="Apps you marked productive" tone="violet"/></div>
-    <section className="panel milestones-panel"><div className="panel-heading"><div><div className="eyebrow">SCOUT'S FIELD BADGES</div><h3>Little wins worth keeping.</h3></div><span className="milestone-count">{data.milestones.filter(m => m.achievedAt).length} / {data.milestones.length} earned</span></div><div className="milestone-grid">{data.milestones.map(m => <div className={`milestone-card ${m.achievedAt ? 'earned' : ''}`} key={m.code}><div className="milestone-icon"><Trophy size={17}/></div><div className="milestone-copy"><strong>{m.title}</strong><span>{m.description}</span><div className="milestone-progress"><i style={{ width: `${Math.min(100, Math.round(m.progress / m.target * 100))}%` }}/></div></div><b className="milestone-state">{m.achievedAt ? 'EARNED' : `${Math.round(m.progress / m.target * 100)}%`}</b></div>)}</div></section>
-    <div className="lower-grid"><section className="panel activity-panel"><div className="panel-heading"><div><div className="eyebrow">RECENTLY ACTIVE</div><h3>Your activity</h3></div><button className="more-link" onClick={() => onPage('activity')}>View all <ChevronRight size={14}/></button></div>{data.recentActivity.length ? <ActivityList items={data.recentActivity.slice(0, 4)}/> : <EmptyState icon={<Activity size={20}/>} title="Your activity will show up here" copy="Enable tracking and spend a little time on your computer."/>}</section><section className="panel intention-panel"><div className="panel-heading"><div><div className="eyebrow">YOUR INTENTIONS</div><h3>Things to do</h3></div><button className="round-plus" onClick={() => onPage('focus')}><Plus size={17}/></button></div><div className="task-list">{data.tasks.filter(t => !t.completedAt).slice(0, 4).map(t => <div className="task-row" key={t.id}><span className="task-bullet"/><span>{t.title}</span><button onClick={() => void run(() => window.cys.completeTask(t.id))} title="Complete task"><Check size={14}/></button></div>)}{!data.tasks.some(t => !t.completedAt) && <div className="empty-task">No open intentions yet. Start with one small thing.</div>}</div><button className="add-task-link" onClick={() => onPage('focus')}><Plus size={14}/> Add an intention</button></section></div>
+    <div className="overview-widgets">{layout.filter(item => item.visible).map(item => <div className={`overview-widget overview-widget-${item.id}`} key={item.id}>{widgetContent[item.id]}</div>)}</div>
   </div>;
 }
 function StatCard({ icon, label, value, note, tone }: { icon: React.ReactNode; label: string; value: string; note: string; tone: string }) { return <div className="stat-card"><div className={`stat-icon ${tone}`}>{icon}</div><div className="stat-label">{label}</div><div className="stat-value">{value}</div><div className="stat-note">{note}</div></div>; }
@@ -848,6 +861,8 @@ function SettingsPage({
   const [exportMessage, setExportMessage] = useState('');
   const [exportError, setExportError] = useState('');
   const [readiness, setReadiness] = useState<import('../shared/types.js').SystemReadiness | null>(null);
+  const [performanceDiagnostics, setPerformanceDiagnostics] = useState<import('../shared/types.js').PerformanceDiagnosticsSnapshot | null>(null);
+  const [diagnosticsPreview, setDiagnosticsPreview] = useState('');
   const [diagMessage, setDiagMessage] = useState('');
 
   const isSessionActive = Boolean(
@@ -857,11 +872,36 @@ function SettingsPage({
 
   useEffect(() => {
     void window.cys.getSystemReadiness().then(setReadiness).catch(() => {});
+    void window.cys.getPerformanceDiagnostics().then(setPerformanceDiagnostics).catch(() => {});
   }, []);
+
+  const refreshDiagnostics = async () => {
+    try {
+      const [health, metrics] = await Promise.all([window.cys.getSystemReadiness(), window.cys.getPerformanceDiagnostics()]);
+      setReadiness(health);
+      setPerformanceDiagnostics(metrics);
+      setDiagMessage('Diagnostics refreshed locally.');
+    } catch { setDiagMessage('Could not refresh diagnostics.'); }
+  };
+
+  const previewDiagnostics = async () => {
+    try {
+      const preview = await window.cys.getSanitizedDiagnostics();
+      setDiagnosticsPreview(preview);
+      setDiagMessage('Review the sanitized bundle preview before saving or copying it.');
+    } catch { setDiagMessage('Could not prepare the diagnostics preview.'); }
+  };
+
+  const saveDiagnostics = async () => {
+    try {
+      const path = await window.cys.exportDiagnosticBundle();
+      if (path) setDiagMessage(`Sanitized diagnostic bundle saved to ${path}`);
+    } catch { setDiagMessage('Could not save the diagnostic bundle.'); }
+  };
 
   const copyDiagnostics = async () => {
     try {
-      const report = await window.cys.getSanitizedDiagnostics();
+      const report = diagnosticsPreview || await window.cys.getSanitizedDiagnostics();
       await navigator.clipboard.writeText(report);
       setDiagMessage('Sanitized diagnostic report copied to clipboard.');
       setTimeout(() => setDiagMessage(''), 4000);
@@ -971,7 +1011,7 @@ function SettingsPage({
       <section className="panel settings-panel">
         <div className="panel-heading">
           <div><div className="eyebrow">P0.0 · READINESS & HEALTH</div><h3>System readiness & diagnostics</h3></div>
-          <button className="button button-light" onClick={() => void copyDiagnostics()}><Copy size={15}/> Copy sanitized diagnostics</button>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}><button className="button button-light" onClick={() => void refreshDiagnostics()}><Monitor size={15}/> Refresh local status</button><button className="button button-light" onClick={() => void previewDiagnostics()}><Eye size={15}/> Preview bundle</button></div>
         </div>
         {diagMessage && <div className="success-banner">{diagMessage}</div>}
         {readiness && (
@@ -982,6 +1022,21 @@ function SettingsPage({
             <div className="p2-summary"><span>Integration bridge</span><strong>127.0.0.1:{readiness.browserBridge.port}</strong><small>{readiness.browserBridge.paired ? 'Token active' : 'Awaiting extension'}</small></div>
           </div>
         )}
+        {performanceDiagnostics && (
+          <>
+            <div className="p2-summary-grid" style={{ marginTop: 12 }}>
+              <div className="p2-summary"><span>Startup to interactive</span><strong>{performanceDiagnostics.startup.mainModuleToInteractiveMs === null ? 'Waiting for sample' : `${performanceDiagnostics.startup.mainModuleToInteractiveMs} ms`}</strong><small>{performanceDiagnostics.startup.withinInteractiveBudget === null ? 'Measured after the main screen loads' : performanceDiagnostics.startup.withinInteractiveBudget ? 'Under 2.5 s budget' : 'Over 2.5 s budget'} · Window ready {performanceDiagnostics.startup.mainModuleToWindowReadyMs ?? 'pending'} ms</small></div>
+              <div className="p2-summary"><span>Memory · main / app</span><strong>{performanceDiagnostics.processes.mainMemoryMb} / {performanceDiagnostics.processes.appWorkingSetMb} MB</strong><small>Electron app working set includes renderer/helper processes reported by Electron</small></div>
+              <div className="p2-summary"><span>Sampled app CPU</span><strong>{performanceDiagnostics.processes.sampledCpuPercent === null ? 'Waiting' : `${performanceDiagnostics.processes.sampledCpuPercent}%`}</strong><small>{performanceDiagnostics.processes.sampleCount} sample(s) · {performanceDiagnostics.processes.sampleWindowSeconds}s window; recent activity may affect it</small><small>By process: {Object.entries(performanceDiagnostics.processes.sampledCpuByProcessType).map(([kind, value]) => `${kind} ${value}%`).join(' · ') || 'waiting for sample'}</small></div>
+              <div className="p2-summary"><span>Database size / query latency</span><strong>{(performanceDiagnostics.database.sizeBytes / (1024 * 1024)).toFixed(1)} MB · p95 {performanceDiagnostics.database.queryPerformance.p95Ms} ms</strong><small>Max {performanceDiagnostics.database.queryPerformance.maxMs} ms · {performanceDiagnostics.database.queryPerformance.over50Ms} query sample(s) over 50 ms</small></div>
+              <div className="p2-summary"><span>Monitor / extension</span><strong>{performanceDiagnostics.monitorStatus} / {performanceDiagnostics.extensionStatus}</strong><small>Calendar: {performanceDiagnostics.calendarProviders.length ? performanceDiagnostics.calendarProviders.join(', ') : 'none connected'}</small></div>
+              <div className="p2-summary"><span>Background schedulers</span><strong>{Object.values(performanceDiagnostics.scheduler).filter(Boolean).length} active</strong><small>{Object.entries(performanceDiagnostics.scheduler).filter(([, active]) => active).map(([name]) => name).join(', ') || 'none reported'}</small></div>
+            </div>
+            <div className="p2-callout" style={{ marginTop: 12 }}><ShieldCheck size={16}/><div><strong>Private by design</strong><p style={{ margin: '4px 0 0' }}>Bundle content excludes task, journal and window-title text; tokens; and absolute file paths. Error details are replaced with source and error type.</p></div></div>
+            {performanceDiagnostics.recentErrors.length > 0 && <div className="diagnostics-error-list" aria-label="Recent sanitized errors">{performanceDiagnostics.recentErrors.map((item, index) => <div key={`${item.at}-${index}`}>{new Date(item.at).toLocaleString()} · {item.source} · {item.kind} · details redacted</div>)}</div>}
+          </>
+        )}
+        {diagnosticsPreview && <section className="diagnostics-preview"><div className="panel-heading"><div><div className="eyebrow">EXACT SANITIZED CONTENT</div><h4>Diagnostic bundle preview</h4></div><button className="button button-ghost" onClick={() => setDiagnosticsPreview('')}>Close preview</button></div><pre>{diagnosticsPreview}</pre><div style={{ display: 'flex', gap: 8 }}><button className="button button-dark" onClick={() => void saveDiagnostics()}><Download size={14}/> Save JSON bundle</button><button className="button button-light" onClick={() => void copyDiagnostics()}><Copy size={14}/> Copy preview</button></div></section>}
         <p className="small-muted">First-run readiness verification is non-blocking. Core task and focus workflows remain operational even if native monitoring or browser extensions are not yet configured.</p>
       </section>
 

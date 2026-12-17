@@ -1,14 +1,36 @@
 import os from 'node:os';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { app } from 'electron';
 import type { Storage } from '../database/storage.js';
 import type { SettingsService } from './settings.js';
 import type { MonitorService } from './monitor.js';
 import type { P2Service } from './p2.js';
-import type { SystemReadiness, BrowserBridgeStatus } from '../../shared/types.js';
+import type { SystemReadiness, BrowserBridgeStatus, PerformanceDiagnosticsSnapshot } from '../../shared/types.js';
+
+type RuntimeError = PerformanceDiagnosticsSnapshot['recentErrors'][number];
+const recentRuntimeErrors: RuntimeError[] = [];
+
+/** Stores only static source/type metadata; raw error messages are deliberately discarded. */
+export function recordDiagnosticsError(source: string, error: unknown): void {
+  const safeSource = source.replace(/[^a-z0-9 _.-]/gi, '').slice(0, 48) || 'Application';
+  const kind = error instanceof Error && error.name ? error.name.replace(/[^a-z0-9 _.-]/gi, '').slice(0, 32) : 'Error';
+  recentRuntimeErrors.push({ at: new Date().toISOString(), source: safeSource, kind, detail: 'redacted' });
+  if (recentRuntimeErrors.length > 20) recentRuntimeErrors.splice(0, recentRuntimeErrors.length - 20);
+}
+
+export function getSanitizedDiagnosticErrors(limit = 10): RuntimeError[] {
+  return recentRuntimeErrors.slice(-Math.max(0, Math.floor(limit))).map(error => ({ ...error }));
+}
 
 export class ReadinessService {
+  private mainStartedAt: number;
+  private windowReadyAt: number | null = null;
+  private uiInteractiveAt: number | null = null;
+  private schedulerStatusProvider: () => Record<string, boolean> = () => ({ appReady: app.isReady() });
+  private startupPhaseProvider: () => Record<string, number> = () => ({});
+  private runtimeSamples: Array<{ at: number; cpuPercent: number; cpuByProcessType: Record<string, number> }> = [];
+
   constructor(
     private storage: Storage,
     private settings: SettingsService,
@@ -16,8 +38,95 @@ export class ReadinessService {
     private p2: P2Service,
     private bridgePort = 47831,
     private isSingleInstance = true,
-    private bridgeStatusProvider?: () => BrowserBridgeStatus
-  ) {}
+    private bridgeStatusProvider?: () => BrowserBridgeStatus,
+    mainStartedAt = performance.now()
+  ) { this.mainStartedAt = mainStartedAt; }
+
+  setSchedulerStatusProvider(provider: () => Record<string, boolean>): void { this.schedulerStatusProvider = provider; }
+  setStartupPhaseProvider(provider: () => Record<string, number>): void { this.startupPhaseProvider = provider; }
+  markWindowReady(): void { this.windowReadyAt ??= performance.now(); }
+  markUiInteractive(): void {
+    this.uiInteractiveAt ??= performance.now();
+    if (process.env.CYS_PERF_PROBE !== '1') return;
+    this.runtimeSamples = [];
+    try { app.getAppMetrics(); } catch { /* establish a clean baseline for the idle sample window */ }
+    const ready = this.getPerformanceDiagnostics();
+    console.info(`[CYS_PERF_PROBE_READY] ${JSON.stringify(ready)}`);
+    const holdMs = Math.max(0, Math.min(120_000, Number(process.env.CYS_PERF_PROBE_HOLD_MS) || 0));
+    setTimeout(() => {
+      console.info(`[CYS_PERF_PROBE_IDLE] ${JSON.stringify(this.getPerformanceDiagnostics())}`);
+      app.quit();
+    }, holdMs).unref?.();
+  }
+
+  sampleRuntimeMetrics(): void {
+    try {
+      const metrics = app.getAppMetrics();
+      const cpuPercent = metrics.reduce((sum, item) => sum + (Number.isFinite(item.cpu?.percentCPUUsage) ? item.cpu.percentCPUUsage : 0), 0);
+      const cpuByProcessType: Record<string, number> = {};
+      for (const item of metrics) {
+        const rawType = String(item.type ?? 'Other');
+        const type = ['Browser', 'Renderer', 'GPU', 'Utility', 'Plugin', 'Pepper Plugin', 'Zygote', 'Other'].includes(rawType) ? rawType : 'Other';
+        cpuByProcessType[type] = (cpuByProcessType[type] ?? 0) + (Number.isFinite(item.cpu?.percentCPUUsage) ? item.cpu.percentCPUUsage : 0);
+      }
+      this.runtimeSamples.push({ at: Date.now(), cpuPercent, cpuByProcessType });
+      const cutoff = Date.now() - 60_000;
+      this.runtimeSamples = this.runtimeSamples.filter(sample => sample.at >= cutoff).slice(-8);
+    } catch { /* metrics can be unavailable before Electron is ready */ }
+  }
+
+  getPerformanceDiagnostics(): PerformanceDiagnosticsSnapshot {
+    const readiness = this.check();
+    const mainMemoryMb = process.memoryUsage().rss / (1024 * 1024);
+    let appWorkingSetMb = mainMemoryMb;
+    try {
+      appWorkingSetMb = app.getAppMetrics().reduce((sum, item) => sum + (item.memory?.workingSetSize ?? 0), 0) / 1024;
+      if (!Number.isFinite(appWorkingSetMb) || appWorkingSetMb === 0) appWorkingSetMb = mainMemoryMb;
+    } catch { /* preserve Node's main-process RSS */ }
+    let sizeBytes = 0;
+    for (const suffix of ['', '-wal', '-shm']) {
+      try { sizeBytes += statSync(`${this.storage.filePath}${suffix}`).size; } catch { /* database sidecar not present */ }
+    }
+    const cpu = this.runtimeSamples.map(sample => sample.cpuPercent);
+    const cpuTypeTotals: Record<string, { total: number; samples: number }> = {};
+    for (const sample of this.runtimeSamples) for (const [type, value] of Object.entries(sample.cpuByProcessType)) {
+      const aggregate = cpuTypeTotals[type] ??= { total: 0, samples: 0 };
+      aggregate.total += value;
+      aggregate.samples += 1;
+    }
+    const cpuByProcessType = Object.fromEntries(Object.entries(cpuTypeTotals).map(([type, value]) => [type, Number((value.total / value.samples).toFixed(2))]));
+    const bridge = this.bridgeStatusProvider?.();
+    const extensionStatus = bridge?.portConflict ? 'port conflict' : !bridge?.bound ? 'disconnected' : !bridge?.paired ? 'not paired' : bridge.lastReceivedAt && Date.now() - Date.parse(bridge.lastReceivedAt) < 60_000 ? 'connected' : 'paired, awaiting activity';
+    const mainModuleToWindowReadyMs = this.windowReadyAt === null ? null : Math.round(this.windowReadyAt - this.mainStartedAt);
+    const mainModuleToInteractiveMs = this.uiInteractiveAt === null ? null : Math.round(this.uiInteractiveAt - this.mainStartedAt);
+    return {
+      generatedAt: new Date().toISOString(),
+      appVersion: (() => { try { return app.getVersion(); } catch { return 'unknown'; } })(),
+      runtime: { node: process.version, electron: process.versions.electron ?? 'unknown', platform: process.platform, architecture: process.arch, uptimeSeconds: Math.round(process.uptime()) },
+      startup: { mainModuleToWindowReadyMs, mainModuleToInteractiveMs, interactiveBudgetMs: 2500, withinInteractiveBudget: mainModuleToInteractiveMs === null ? null : mainModuleToInteractiveMs < 2500, phases: this.startupPhaseProvider() },
+      processes: {
+        mainMemoryMb: Number(mainMemoryMb.toFixed(1)),
+        appWorkingSetMb: Number(appWorkingSetMb.toFixed(1)),
+        sampledCpuPercent: cpu.length ? Number((cpu.reduce((sum, value) => sum + value, 0) / cpu.length).toFixed(2)) : null,
+        sampledCpuByProcessType: cpuByProcessType,
+        sampleCount: cpu.length,
+        sampleWindowSeconds: cpu.length > 1 ? Math.min(60, Math.round((this.runtimeSamples.at(-1)!.at - this.runtimeSamples[0]!.at) / 1000)) : 0
+      },
+      database: {
+        sizeBytes, integrity: readiness.database.integrity, schemaVersion: readiness.database.schemaVersion,
+        tablesCount: readiness.database.tablesCount, queryPerformance: this.storage.getQueryPerformanceSnapshot()
+      },
+      monitorStatus: readiness.monitor.status,
+      extensionStatus,
+      calendarProviders: readiness.calendar.connectedProviders,
+      scheduler: this.schedulerStatusProvider(),
+      recentErrors: getSanitizedDiagnosticErrors(10)
+    };
+  }
+
+  getDiagnosticBundle(): string {
+    return JSON.stringify({ formatVersion: 1, app: 'CaughtYouSlacking', diagnostics: this.getPerformanceDiagnostics() }, null, 2);
+  }
 
   check(): SystemReadiness {
     const platform = process.platform;
@@ -127,13 +236,13 @@ export class ReadinessService {
       `- Integrity Check: ${readiness.database.integrity}`,
       `- Schema Migration Version: ${readiness.database.schemaVersion}`,
       `- Tables Verified: ${readiness.database.tablesCount}`,
-      `- Path: ${readiness.database.path}`,
+      `- Path: <local database>`,
       '',
       '## Native Foreground Monitor',
       `- Status: ${readiness.monitor.status}`,
       `- Helper Available: ${readiness.monitor.helperAvailable ? 'YES' : 'NO'}`,
-      `- Helper Path: ${readiness.monitor.helperPath}`,
-      `- Last Error: ${readiness.monitor.lastError ?? 'None'}`,
+      `- Helper Path: <local Windows monitor helper>`,
+      `- Last Error: ${readiness.monitor.lastError ? 'Error details redacted' : 'None'}`,
       '',
       '## Integrations & Privacy Boundaries',
       `- Local Loopback Bridge: Port ${readiness.browserBridge.port} (Loopback Only)`,
@@ -144,7 +253,7 @@ export class ReadinessService {
       `- Single Instance Lock: ${readiness.lifecycle.isSingleInstance ? 'ACTIVE' : 'DUPLICATE BLOCKED'}`,
       '',
       '## Privacy Notice',
-      'This diagnostic report contains zero personal data: no window titles, task descriptions, personal notes, browser domains, full URLs, or OAuth tokens.'
+      'This diagnostic report contains no task or journal text, window titles, browser domains, OAuth tokens, or absolute local paths.'
     ].join('\n');
   }
 }

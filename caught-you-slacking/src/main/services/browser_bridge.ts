@@ -25,6 +25,8 @@ function safeCompare(a: string, b: string): boolean {
 
 export class BrowserBridgeService {
   private server: Server | null = null;
+  private readonly ruleStreams = new Map<ServerResponse, NodeJS.Timeout>();
+  private lastRulePayload = '';
   private isBound = false;
   private portConflict = false;
   private lastError: string | null = null;
@@ -82,6 +84,11 @@ export class BrowserBridgeService {
 
   stop(): Promise<void> {
     return new Promise(resolve => {
+      for (const [response, heartbeat] of this.ruleStreams) {
+        clearInterval(heartbeat);
+        response.end();
+      }
+      this.ruleStreams.clear();
       if (this.server) {
         this.server.close(() => {
           this.isBound = false;
@@ -92,6 +99,25 @@ export class BrowserBridgeService {
         resolve();
       }
     });
+  }
+
+  notifyRulesChanged(): void {
+    try {
+      const payload = JSON.stringify(this.p2.getBrowserRules());
+      if (payload === this.lastRulePayload) return;
+      this.lastRulePayload = payload;
+      for (const [response] of this.ruleStreams) {
+        if (response.destroyed || response.writableEnded) {
+          const heartbeat = this.ruleStreams.get(response);
+          if (heartbeat) clearInterval(heartbeat);
+          this.ruleStreams.delete(response);
+          continue;
+        }
+        try { response.write(`data: ${payload}\n\n`); } catch { /* connection close event removes the stream */ }
+      }
+    } catch (error) {
+      console.warn('[BrowserBridge] Could not refresh streamed protection rules:', error);
+    }
   }
 
   getStatus(): BrowserBridgeStatus {
@@ -220,6 +246,29 @@ export class BrowserBridgeService {
       return;
     }
 
+    if (req.method === 'GET' && url.pathname === '/api/rules/stream') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-store',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no'
+      });
+      const payload = JSON.stringify(this.p2.getBrowserRules());
+      this.lastRulePayload = payload;
+      res.write(`data: ${payload}\n\n`);
+      const heartbeat = setInterval(() => {
+        if (!res.destroyed && !res.writableEnded) res.write(': keepalive\n\n');
+      }, 15000);
+      heartbeat.unref();
+      this.ruleStreams.set(res, heartbeat);
+      res.on('close', () => {
+        const activeHeartbeat = this.ruleStreams.get(res);
+        if (activeHeartbeat) clearInterval(activeHeartbeat);
+        this.ruleStreams.delete(res);
+      });
+      return;
+    }
+
     // 5. Route: GET /api/status or /health
     if (req.method === 'GET' && (url.pathname === '/api/status' || url.pathname === '/health')) {
       res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -343,7 +392,7 @@ export class BrowserBridgeService {
 
       try {
         const parsed = protectionOverrideInputSchema.parse(body);
-        const result = this.p2.emergencyOverride(parsed.reason, parsed.acknowledged, parsed.minutes);
+        const result = await this.p2.requestEmergencyOverride(parsed.reason, parsed.acknowledged, parsed.minutes);
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ success: true, ...result }));
         this.onBroadcast?.('dashboard:updated');
@@ -411,24 +460,63 @@ export class BrowserBridgeService {
   }
 
   private async readJsonBody(req: IncomingMessage, res: ServerResponse): Promise<unknown | null> {
-    let raw = '';
-    req.setEncoding('utf8');
+    return new Promise(resolve => {
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      let oversized = Number(req.headers['content-length']) > MAX_PAYLOAD_BYTES;
+      let oversizedDrainTimer: ReturnType<typeof setTimeout> | undefined;
 
-    for await (const chunk of req) {
-      raw += chunk;
-      if (raw.length > MAX_PAYLOAD_BYTES) {
-        res.writeHead(413, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Payload size exceeds the 64 KB limit.' }));
-        return null;
+      const boundOversizedDrain = () => {
+        oversizedDrainTimer ??= setTimeout(() => req.destroy(), 5_000);
+      };
+
+      const reply = (status: number, error: string, closeConnection = false) => {
+        if (closeConnection) res.shouldKeepAlive = false;
+        res.writeHead(status, {
+          'Content-Type': 'application/json',
+          ...(closeConnection ? { Connection: 'close' } : {})
+        });
+        res.end(JSON.stringify({ error }));
+      };
+
+      if (oversized) {
+        // Drain the declared body before sending the response; this avoids resetting
+        // clients that are still writing. The deadline bounds oversized uploads.
+        boundOversizedDrain();
       }
-    }
 
-    try {
-      return JSON.parse(raw);
-    } catch {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Malformed JSON payload.' }));
-      return null;
-    }
+      req.on('data', (chunk: Buffer | string) => {
+        const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += data.byteLength;
+        if (totalBytes > MAX_PAYLOAD_BYTES && !oversized) {
+          oversized = true;
+          chunks.length = 0;
+          boundOversizedDrain();
+        }
+        if (!oversized) chunks.push(data);
+      });
+
+      req.once('end', () => {
+        if (oversizedDrainTimer) clearTimeout(oversizedDrainTimer);
+        if (oversized) {
+          reply(413, 'Payload size exceeds the 64 KB limit.', true);
+          resolve(null);
+          return;
+        }
+
+        try {
+          resolve(JSON.parse(Buffer.concat(chunks, totalBytes).toString('utf8')));
+        } catch {
+          reply(400, 'Malformed JSON payload.');
+          resolve(null);
+        }
+      });
+
+      req.once('error', () => {
+        if (oversizedDrainTimer) clearTimeout(oversizedDrainTimer);
+        if (!res.headersSent && !res.destroyed) reply(400, 'Request body could not be read.');
+        resolve(null);
+      });
+    });
   }
 }

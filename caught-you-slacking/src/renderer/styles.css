@@ -814,6 +814,61 @@ body {
   width: 100%;
   border-collapse: collapse;
 }
+
+/* P2.7 dashboard ordering uses the existing 12-column rhythm. */
+.overview-widgets{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:16px;align-items:start}
+.overview-widget{min-width:0}
+.overview-widget-focus,.overview-widget-scout,.overview-widget-activity,.overview-widget-intentions{grid-column:span 6}
+.overview-widget-stats,.overview-widget-milestones{grid-column:1/-1}
+.overview-widget .focus-card,.overview-widget .companion-card-large{height:100%}
+.dashboard-layout-editor{display:grid;gap:6px;margin-top:12px}
+.dashboard-layout-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:7px 10px;border:1px solid var(--line);border-radius:8px}
+.dashboard-layout-row label{display:flex;align-items:center;gap:8px;font-size:12px}
+.dashboard-layout-row>div{display:flex;gap:4px}
+.dashboard-layout-row .button{height:30px;min-width:32px;padding:0 7px}
+.role-preset-preview{align-items:flex-start}
+.role-preset-preview p{margin:5px 0;font-size:12px;color:var(--muted)}
+.role-preset-preview small{display:block;margin-top:8px;line-height:1.5;color:var(--muted)}
+.diagnostics-preview{margin-top:16px;padding:16px;border:1px solid var(--line);border-radius:12px;background:var(--paper);color:var(--ink)}
+.diagnostics-preview .panel-heading{align-items:flex-start;gap:12px}
+.diagnostics-preview h4{margin:5px 0 0;font-size:14px}
+.diagnostics-preview pre{max-height:360px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;padding:12px;border-radius:8px;background:#151712;color:#f4f3ed;font:11px/1.55 Consolas,'Courier New',monospace}
+.diagnostics-error-list{max-height:180px;overflow:auto;margin-top:12px;padding:9px 11px;border:1px solid var(--line);border-radius:8px;color:var(--muted);font-size:11px;line-height:1.6}
+
+/* Light is the original paper palette; Midnight is now an actual dark theme. */
+html[data-cys-theme="light"]{color-scheme:light;--ink:#23251f;--muted:#77776e;--line:#e9e5dc;--paper:#fffefa;background:#f6f3ed;color:#24251f}
+html[data-cys-theme="light"] body,html[data-cys-theme="light"] .app-shell,html[data-cys-theme="light"] .main-area{background:#f6f3ed;color:#24251f}
+html[data-cys-theme="light"] .sidebar{background:#fbfaf6;border-right-color:#e9e5dc}
+html[data-cys-theme="light"] .topbar{background:#f8f6f1;border-bottom-color:#e9e5dc}
+html[data-cys-theme="light"] .panel,html[data-cys-theme="light"] .stat-card,html[data-cys-theme="light"] .workspace-pill{background:#fffefa;border-color:#e9e5dc;color:#24251f}
+html[data-cys-theme="light"] .page-heading h1{color:#292a24}
+
+html[data-cys-theme="dark"],html[data-cys-theme="midnight"]{color-scheme:dark;--ink:#f1f2ec;--muted:#a6a89e;--line:#41443c;--paper:#292c26;--orange:var(--cys-accent,#ed784b);--orange-soft:#3d332d;--green:#9ac5a8;--pink:#d9879b;--purple:#b6a7d2;background:#20221e;color:#f1f2ec}
+html[data-cys-theme="dark"] body,html[data-cys-theme="midnight"] body,html[data-cys-theme="dark"] .app-shell,html[data-cys-theme="midnight"] .app-shell,html[data-cys-theme="dark"] .main-area,html[data-cys-theme="midnight"] .main-area{background:#20221e;color:#f1f2ec}
+html[data-cys-theme="dark"] .sidebar,html[data-cys-theme="midnight"] .sidebar{background:#252722;border-right-color:#41443c}
+html[data-cys-theme="dark"] .topbar,html[data-cys-theme="midnight"] .topbar{background:#252722;border-bottom-color:#41443c}
+html[data-cys-theme="dark"] .panel,html[data-cys-theme="midnight"] .panel,html[data-cys-theme="dark"] .stat-card,html[data-cys-theme="midnight"] .stat-card,html[data-cys-theme="dark"] .workspace-pill,html[data-cys-theme="midnight"] .workspace-pill{background:#292c26;border-color:#41443c;color:#f1f2ec}
+html[data-cys-theme="dark"] .nav-item,html[data-cys-theme="midnight"] .nav-item{color:#c4c6bc}
+html[data-cys-theme="dark"] .nav-item.active,html[data-cys-theme="midnight"] .nav-item.active{background:#3a332c;color:#fff}
+html[data-cys-theme="dark"] .page-heading h1,html[data-cys-theme="midnight"] .page-heading h1{color:#f4f3ed}
+html[data-cys-theme="dark"] .button-light,html[data-cys-theme="midnight"] .button-light,html[data-cys-theme="dark"] .button-ghost,html[data-cys-theme="midnight"] .button-ghost{background:#30332d;border-color:#4a4d44;color:#eee}
+
+html[data-cys-theme="high-contrast"]{color-scheme:dark;--ink:#fff;--muted:#fff;--line:#fff;--paper:#000;background:#000;color:#fff}
+html[data-cys-theme="high-contrast"] body,html[data-cys-theme="high-contrast"] .app-shell,html[data-cys-theme="high-contrast"] .main-area,html[data-cys-theme="high-contrast"] .sidebar,html[data-cys-theme="high-contrast"] .topbar{background:#000!important;color:#fff!important;border-color:#fff!important}
+html[data-cys-theme="high-contrast"] .panel,html[data-cys-theme="high-contrast"] .stat-card,html[data-cys-theme="high-contrast"] .workspace-pill{background:#000!important;color:#fff!important;border:2px solid #fff!important}
+html[data-cys-theme="high-contrast"] button,html[data-cys-theme="high-contrast"] input,html[data-cys-theme="high-contrast"] select,html[data-cys-theme="high-contrast"] textarea{border:2px solid currentColor!important}
+
+/* Accent-filled controls always use the computed AA foreground. */
+html[data-cys-theme] .button-dark{background:var(--cys-accent,#292b25)!important;color:var(--cys-accent-foreground,#fff)!important}
+html[data-cys-theme] .p2-tabs button.selected{background:var(--cys-accent,#ed784b)!important;color:var(--cys-accent-foreground,#fff)!important}
+html[data-cys-high-contrast="true"] *{color:#fff!important;background-color:#000!important;border-color:#fff!important;box-shadow:none!important;text-shadow:none!important}
+html[data-cys-high-contrast="true"] button:disabled{opacity:1}
+html[data-cys-high-contrast="true"] .button-dark,html[data-cys-high-contrast="true"] .p2-tabs button.selected{background:var(--cys-accent,#ffd700)!important;color:var(--cys-accent-foreground,#000)!important}
+html[data-cys-high-contrast="true"] .nav-item.active,html[data-cys-high-contrast="true"] .stat-value,html[data-cys-high-contrast="true"] .timer-display,html[data-cys-high-contrast="true"] .big-timer{color:#ffd700!important}
+html[data-cys-high-contrast="true"] :focus-visible{outline:3px solid #ffd700!important;outline-offset:3px!important}
+html[data-cys-high-contrast="true"] .button-danger{background:#b00000!important;color:#fff!important;border-color:#fff!important}
+
+@media (max-width: 1100px){.overview-widget-focus,.overview-widget-scout,.overview-widget-activity,.overview-widget-intentions{grid-column:1/-1}}
 .report-table-visible th,
 .report-table-visible td {
   padding: 8px 6px;

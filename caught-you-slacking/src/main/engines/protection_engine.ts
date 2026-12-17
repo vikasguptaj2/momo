@@ -57,8 +57,8 @@ export function isSystemExemptApp(appName: string): boolean {
  * Evaluates application enforcement against active protection settings.
  * Default behavior remains non-destructive warnings.
  * Strict mode requires explicit opt-in and acknowledgement.
- * Even in strict mode, processes are NEVER terminated automatically if they cannot be verified
- * or might contain unsaved work; launch prevention and blocking prompts are used instead.
+ * App restrictions remain prompts because this service never closes, kills, hides, or blocks
+ * an already-running user application. Website blocks are handled separately by the browser.
  */
 export function evaluateAppProtection(params: {
   appName: string;
@@ -187,25 +187,13 @@ export function evaluateAppProtection(params: {
   const isStrict = Boolean(profile.strict_mode_enabled && profile.strict_mode_acknowledged_at);
 
   if (isStrict && blockRule.action === 'block') {
-    // Safety guardrail: Never force-kill an app with unsaved work!
-    if (hasUnsavedWork) {
-      return {
-        appName,
-        allowed: false,
-        action: 'prompt',
-        reason: `Application "${appName}" is restricted under Strict Mode, but contains unsaved work. Showing confirmation prompt instead of closing.`,
-        ruleApplied: blockRule.id,
-        safeHandlingNotice: 'Protected from termination to prevent data loss.'
-      };
-    }
-
     return {
       appName,
-      allowed: false,
-      action: 'block',
-      reason: `Application "${appName}" blocked under Strict Mode in profile "${profile.name}".`,
+      allowed: true,
+      action: 'prompt',
+      reason: `Application "${appName}" matches a Strict Mode rule in profile "${profile.name}". The application remains open while a focus reminder is shown${hasUnsavedWork ? ' because unsaved work may be present' : ''}.`,
       ruleApplied: blockRule.id,
-      safeHandlingNotice: 'Non-destructive launch prevention applied.'
+      safeHandlingNotice: 'The application stays open; no process is closed, killed, hidden, or launch-blocked.'
     };
   }
 

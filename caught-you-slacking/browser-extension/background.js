@@ -208,6 +208,15 @@ async function refreshActive() {
     return;
   }
 
+  if (tab.incognito) {
+    await flush();
+    activeDomain = null;
+    activeSince = 0;
+    currentTabId = null;
+    await chrome.storage.session.remove(['activeDomain', 'activeSince', 'currentTabId']);
+    return;
+  }
+
   const domain = domainFromUrl(tab.url);
   if (domain === activeDomain && tab.id === currentTabId) return;
 
@@ -218,84 +227,137 @@ async function refreshActive() {
   await chrome.storage.session.set({ activeDomain, activeSince, currentTabId });
 }
 
-async function updateBlockingRules() {
-  const config = await settings();
+let rulesStreamController = null;
+let rulesStreamTask = null;
+let rulesRefreshTimer = null;
+
+async function clearProtectionRules() {
   const existing = await chrome.declarativeNetRequest.getDynamicRules();
   const removeRuleIds = existing.filter(rule => rule.id >= 1000 && rule.id < 3000).map(rule => rule.id);
+  if (removeRuleIds.length) await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds, addRules: [] });
+  await chrome.storage.local.set({ activeExceptions: [], blockedCount: 0 });
+}
 
+async function applyBlockingRulesData(data) {
+  const existing = await chrome.declarativeNetRequest.getDynamicRules();
+  const removeRuleIds = existing.filter(rule => rule.id >= 1000 && rule.id < 3000).map(rule => rule.id);
+  const blocked = [...new Set(data.blockedDomains || [])].slice(0, 300);
+  const allowed = [...new Set(data.allowedDomains || [])].slice(0, 300);
+  const activeProfName = data.activeProfile?.name || 'Focus Shield';
+  const profReason = data.protectionReason || 'Distracting website restricted during focus.';
+
+  await chrome.storage.local.set({ activeExceptions: data.exceptions || [], blockedCount: blocked.length });
+  const addRules = [
+    ...allowed.map((domain, index) => ({
+      id: 2000 + index,
+      priority: 2,
+      action: { type: 'allow' },
+      condition: { urlFilter: `||${domain}^`, resourceTypes: ['main_frame'] }
+    })),
+    ...blocked.map((domain, index) => {
+      const redirectUrl = chrome.runtime.getURL(`blocked.html?domain=${encodeURIComponent(domain)}&profile=${encodeURIComponent(activeProfName)}&reason=${encodeURIComponent(profReason)}`);
+      return {
+        id: 1000 + index,
+        priority: 1,
+        action: { type: 'redirect', redirect: { url: redirectUrl } },
+        condition: { urlFilter: `||${domain}^`, resourceTypes: ['main_frame'] }
+      };
+    })
+  ];
+  await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds, addRules });
+}
+
+async function updateBlockingRules() {
+  const config = await settings();
   if (!config.enabled || !config.token) {
-    if (removeRuleIds.length) {
-      await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds, addRules: [] });
-    }
+    await clearProtectionRules();
     return;
   }
 
   try {
-    const response = await fetch(`${BRIDGE}/api/rules`, {
-      headers: { Authorization: `Bearer ${config.token}` }
-    });
-
+    const response = await fetch(`${BRIDGE}/api/rules`, { headers: { Authorization: `Bearer ${config.token}` } });
     if (!response.ok) {
-      // Fail open if unauthorized or error: remove any active block rules so user is never locked out
-      if (removeRuleIds.length) {
-        await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds, addRules: [] });
-      }
+      await clearProtectionRules();
       return;
     }
-
-    const data = await response.json();
-    const blocked = [...new Set(data.blockedDomains || [])].slice(0, 300);
-    const allowed = [...new Set(data.allowedDomains || [])].slice(0, 300);
-    const activeProfName = data.activeProfile?.name || 'Focus Shield';
-    const profReason = data.protectionReason || 'Distracting website restricted during focus.';
-
-    // Save active exceptions locally for popup display
-    await chrome.storage.local.set({
-      activeExceptions: data.exceptions || [],
-      blockedCount: blocked.length
-    });
-
-    const addRules = [
-      // Priority 2: Allowed domains & temporary exceptions bypass block rules
-      ...allowed.map((domain, index) => ({
-        id: 2000 + index,
-        priority: 2,
-        action: { type: 'allow' },
-        condition: { urlFilter: `||${domain}^`, resourceTypes: ['main_frame'] }
-      })),
-      // Priority 1: Blocked domains redirect to friendly Scout block page
-      ...blocked.map((domain, index) => {
-        const redirectUrl = chrome.runtime.getURL(`blocked.html?domain=${encodeURIComponent(domain)}&profile=${encodeURIComponent(activeProfName)}&reason=${encodeURIComponent(profReason)}`);
-        return {
-          id: 1000 + index,
-          priority: 1,
-          action: {
-            type: 'redirect',
-            redirect: { url: redirectUrl }
-          },
-          condition: { urlFilter: `||${domain}^`, resourceTypes: ['main_frame'] }
-        };
-      })
-    ];
-
-    await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds, addRules });
+    await applyBlockingRulesData(await response.json());
   } catch {
-    // Fail-open: if desktop app is offline, immediately clear block rules
-    const latest = await chrome.declarativeNetRequest.getDynamicRules();
-    const stale = latest.filter(rule => rule.id >= 1000 && rule.id < 3000).map(rule => rule.id);
-    if (stale.length) {
-      await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds: stale, addRules: [] });
-    }
+    await clearProtectionRules();
     await chrome.storage.local.set({ connectionStatus: 'disconnected' });
   }
 }
 
+function stopRulesStream() {
+  rulesStreamController?.abort();
+  rulesStreamController = null;
+}
+
+async function listenForRuleChanges() {
+  while (true) {
+    const config = await settings();
+    if (!config.enabled || !config.token) return;
+    const controller = new AbortController();
+    rulesStreamController = controller;
+    try {
+      const response = await fetch(`${BRIDGE}/api/rules/stream`, {
+        headers: { Authorization: `Bearer ${config.token}` },
+        signal: controller.signal
+      });
+      if (!response.ok || !response.body) throw new Error('Desktop protection stream is unavailable.');
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let boundary = buffer.indexOf('\n\n');
+        while (boundary >= 0) {
+          const frame = buffer.slice(0, boundary);
+          buffer = buffer.slice(boundary + 2);
+          const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trim()).join('\n');
+          if (data) {
+            try { await applyBlockingRulesData(JSON.parse(data)); }
+            catch { await clearProtectionRules(); }
+          }
+          boundary = buffer.indexOf('\n\n');
+        }
+      }
+      if (!controller.signal.aborted) throw new Error('Desktop protection stream closed.');
+      return;
+    } catch {
+      if (controller.signal.aborted) return;
+      await clearProtectionRules();
+      await chrome.storage.local.set({ connectionStatus: 'disconnected' });
+      await new Promise(resolveDelay => setTimeout(resolveDelay, 2000));
+    } finally {
+      if (rulesStreamController === controller) rulesStreamController = null;
+    }
+  }
+}
+
+function ensureRulesStream() {
+  if (rulesStreamTask) return;
+  rulesStreamTask = listenForRuleChanges().finally(() => {
+    rulesStreamTask = null;
+    void settings().then(config => { if (config.enabled && config.token) ensureRulesStream(); });
+  });
+}
+
+function scheduleRulesRefresh() {
+  if (rulesRefreshTimer) clearTimeout(rulesRefreshTimer);
+  rulesRefreshTimer = setTimeout(() => {
+    rulesRefreshTimer = null;
+    void updateBlockingRules();
+  }, 250);
+}
+
 // Extension Lifecycle & Listeners
-chrome.tabs.onActivated.addListener(() => { void refreshActive(); });
+chrome.tabs.onActivated.addListener(() => { void refreshActive(); scheduleRulesRefresh(); });
 chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
-  if (tab.active && (changeInfo.url || changeInfo.status === 'complete')) void refreshActive();
+  if (tab.active && (changeInfo.url || changeInfo.status === 'complete')) { void refreshActive(); scheduleRulesRefresh(); }
 });
-chrome.windows.onFocusChanged.addListener(() => { void refreshActive(); });
+chrome.windows.onFocusChanged.addListener(() => { void refreshActive(); scheduleRulesRefresh(); });
 
 chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === 'cys-flush') {
@@ -310,21 +372,27 @@ chrome.alarms.onAlarm.addListener(alarm => {
 
 chrome.runtime.onStartup.addListener(() => {
   chrome.alarms.create('cys-flush', { periodInMinutes: 0.5 });
-  chrome.alarms.create('cys-rules', { periodInMinutes: 1 });
+  chrome.alarms.create('cys-rules', { periodInMinutes: 0.5 });
   void refreshActive();
   void updateBlockingRules();
+  ensureRulesStream();
   void flushQueue();
 });
 
 chrome.runtime.onInstalled.addListener(() => {
   chrome.alarms.create('cys-flush', { periodInMinutes: 0.5 });
-  chrome.alarms.create('cys-rules', { periodInMinutes: 1 });
+  chrome.alarms.create('cys-rules', { periodInMinutes: 0.5 });
   void refreshActive();
   void updateBlockingRules();
+  ensureRulesStream();
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && (changes.enabled || changes.token)) {
+    const nextEnabled = changes.enabled?.newValue ?? true;
+    const nextToken = changes.token?.newValue;
+    if (changes.token || !nextEnabled || nextToken === '') stopRulesStream();
+    else ensureRulesStream();
     void refreshActive();
     void updateBlockingRules();
     void flushQueue();
@@ -342,6 +410,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
   if (message?.action === 'unpair') {
     void (async () => {
+      stopRulesStream();
       const config = await settings();
       if (config.token) {
         try {

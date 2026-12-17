@@ -1336,6 +1336,17 @@ export class P1Service {
     return this.getState();
   }
 
+  /** Adds a role starter once. Subsequent role applications preserve any user edits to this ritual. */
+  ensureRoleStarterRitual(roleId: string, roleName: string, steps: string[]): void {
+    const safeRoleId = roleId.trim().toLowerCase().replace(/[^a-z0-9-]/g, '-');
+    if (!safeRoleId || !Array.isArray(steps) || steps.length < 1 || steps.length > 10 || steps.some(step => typeof step !== 'string' || !step.trim() || step.length > 200)) {
+      throw new Error('Role ritual starter is invalid.');
+    }
+    const id = `cys-role-${safeRoleId}-ritual`;
+    if (this.db.prepare('SELECT 1 AS found FROM scout_rituals WHERE id=?').get(id)) return;
+    this.saveRitual({ id, name: `${roleName} starter ritual`, ritualType: 'work', steps, daysOfWeek: [1, 2, 3, 4, 5], enabled: true });
+  }
+
   deleteRitual(id: string): P1State {
     this.db.prepare('DELETE FROM scout_rituals WHERE id = ?').run(id);
     return this.getState();

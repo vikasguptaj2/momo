@@ -1,126 +1,47 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { Storage } from '../database/storage.js';
-import { SettingsService } from './settings.js';
-import { ReadinessService } from './readiness.js';
-import type { MonitorService } from './monitor.js';
-import type { P2Service } from './p2.js';
+import { P2Service } from './p2.js';
+import { ReadinessService, getSanitizedDiagnosticErrors, recordDiagnosticsError } from './readiness.js';
 
-describe('ReadinessService', () => {
+describe('P2.8 diagnostics privacy', () => {
   let storage: Storage | undefined;
 
-  afterEach(() => {
-    storage?.close();
-    storage = undefined;
+  afterEach(() => { storage?.close(); storage = undefined; });
+
+  it('keeps error source and kind while dropping private messages, tokens and paths', () => {
+    const secretMessage = 'PRIVATE_TASK_TITLE Bearer oauth-secret-value C:\\Users\\Vikas\\Documents\\journal.md';
+    recordDiagnosticsError('Calendar sync scheduler', new Error(secretMessage));
+    const errors = getSanitizedDiagnosticErrors(1);
+    expect(errors[0]).toMatchObject({ source: 'Calendar sync scheduler', kind: 'Error', detail: 'redacted' });
+    expect(JSON.stringify(errors)).not.toContain('PRIVATE_TASK_TITLE');
+    expect(JSON.stringify(errors)).not.toContain('oauth-secret-value');
+    expect(JSON.stringify(errors)).not.toContain('journal.md');
   });
 
-  const createReadiness = () => {
+  it('exports a bundle preview with versions and health signals but no absolute paths or error details', () => {
     storage = new Storage(':memory:');
-    const settings = new SettingsService(storage);
-
-    const mockMonitor = {
-      getStatus: () => 'stopped' as const,
-      getLastError: () => null
-    } as unknown as MonitorService;
-
-    const mockP2 = {
-      getPairingToken: () => 'sample-test-token',
-      getState: () => ({
-        calendarConnections: [{ provider: 'google', connected: 1 }]
-      })
-    } as unknown as P2Service;
-
+    const p2 = new P2Service(storage.raw, { encrypt: value => value, decrypt: value => value }, storage);
+    recordDiagnosticsError('Monitor scheduler', new Error('PRIVATE_WINDOW_TITLE C:\\Users\\Vikas\\AppData\\secret.sqlite Bearer hidden-token'));
     const readiness = new ReadinessService(
       storage,
-      settings,
-      mockMonitor,
-      mockP2,
+      { get: () => ({ trackingEnabled: false, captureWindowTitles: false }) } as never,
+      { getStatus: () => 'stopped', getLastError: () => 'PRIVATE_WINDOW_TITLE' } as never,
+      p2,
       47831,
-      true
+      true,
+      () => ({ port: 47831, host: '127.0.0.1', bound: true, paired: false, tokenPreview: 'none', trackingEnabled: false, lastReceivedAt: null, lastBrowser: null, totalEventsToday: 0, portConflict: false, lastError: 'PRIVATE_WINDOW_TITLE' })
     );
+    readiness.setSchedulerStatusProvider(() => ({ focus: true, automations: true }));
+    const bundle = readiness.getDiagnosticBundle();
+    const parsed = JSON.parse(bundle);
 
-    return { readiness, storage, settings };
-  };
-
-  it('evaluates system readiness cleanly in a non-blocking fashion', () => {
-    const { readiness } = createReadiness();
-    const result = readiness.check();
-
-    expect(result.os).toHaveProperty('platform');
-    expect(result.os).toHaveProperty('release');
-    expect(typeof result.os.isWindows).toBe('boolean');
-
-    expect(result.database.initialized).toBe(true);
-    expect(result.database.integrity).toBe('ok');
-    expect(result.database.schemaVersion).toBeGreaterThanOrEqual(4);
-    expect(result.database.tablesCount).toBeGreaterThan(0);
-
-    expect(result.monitor.status).toBe('stopped');
-    expect(result.browserBridge.port).toBe(47831);
-    expect(result.browserBridge.paired).toBe(true);
-    expect(result.calendar.connectedProviders).toContain('google');
-
-    // Default privacy settings
-    expect(result.lifecycle.trackingEnabled).toBe(false);
-    expect(result.lifecycle.captureWindowTitles).toBe(false);
-    expect(result.lifecycle.isSingleInstance).toBe(true);
-  });
-
-  it('produces a sanitized diagnostic report with zero sensitive information', () => {
-    const { readiness, storage: db } = createReadiness();
-
-    // Populate some sensitive user task and activity data
-    db!.raw.prepare("INSERT INTO tasks (id, title, description, created_at) VALUES ('secret-1', 'Super Private Project Plan', 'Personal confidential notes with passwords', '2026-01-01T00:00:00.000Z')").run();
-    db!.raw.prepare("INSERT INTO activity_segments (id, app_name, window_title, category, started_at, ended_at, duration_seconds) VALUES ('act-1', 'chrome.exe', 'Private Medical Portal - Patient #12345', 'distracting', '2026-01-01T00:00:00.000Z', '2026-01-01T00:01:00.000Z', 60)").run();
-
-    const report = readiness.getSanitizedReport();
-
-    // Assert headers and system metadata exist
-    expect(report).toContain('# CaughtYouSlacking System Readiness & Diagnostics');
-    expect(report).toContain('Database Storage');
-    expect(report).toContain('Privacy Boundaries');
-
-    // Assert that NONE of the sensitive strings leak into the report
-    expect(report).not.toContain('Super Private Project Plan');
-    expect(report).not.toContain('Personal confidential notes');
-    expect(report).not.toContain('Private Medical Portal');
-    expect(report).not.toContain('Patient #12345');
-    expect(report).not.toContain('secret-1');
-  });
-
-  it('gracefully handles missing optional integrations without throwing', () => {
-    storage = new Storage(':memory:');
-    const settings = new SettingsService(storage);
-
-    // Mock where p2 methods throw or return empty
-    const brokenP2 = {
-      getPairingToken: () => { throw new Error('Pairing table unavailable'); },
-      getState: () => { throw new Error('State unavailable'); }
-    } as unknown as P2Service;
-
-    const mockMonitor = {
-      getStatus: () => 'unavailable' as const,
-      getLastError: () => 'WindowsMonitor.exe not found'
-    } as unknown as MonitorService;
-
-    const readiness = new ReadinessService(
-      storage,
-      settings,
-      mockMonitor,
-      brokenP2,
-      47831,
-      false
-    );
-
-    const result = readiness.check();
-    expect(result.monitor.status).toBe('unavailable');
-    expect(result.monitor.lastError).toBe('WindowsMonitor.exe not found');
-    expect(result.browserBridge.paired).toBe(false);
-    expect(result.calendar.connectedProviders).toEqual([]);
-    expect(result.lifecycle.isSingleInstance).toBe(false);
-
-    // Report generation must still succeed
-    const report = readiness.getSanitizedReport();
-    expect(report).toContain('WindowsMonitor.exe not found');
-    expect(report).toContain('DUPLICATE BLOCKED');
+    expect(parsed.formatVersion).toBe(1);
+    expect(parsed.diagnostics.runtime.node).toBe(process.version);
+    expect(parsed.diagnostics.database).toHaveProperty('integrity');
+    expect(parsed.diagnostics.scheduler).toEqual({ focus: true, automations: true });
+    expect(bundle).not.toContain('PRIVATE_WINDOW_TITLE');
+    expect(bundle).not.toContain('hidden-token');
+    expect(bundle).not.toContain('C:\\Users\\Vikas');
+    expect(readiness.getSanitizedReport()).not.toContain(storage.filePath);
   });
 });

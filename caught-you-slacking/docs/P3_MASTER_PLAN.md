@@ -8,6 +8,8 @@
 **Builds on:** Product Overview, Complete Product Implementation Plan, earlier P3 Accounts/Sync/Teams plan, Antigravity Master Prompt Pack.
 **Status:** Product and engineering plan for approval. It is not yet an implementation prompt (Section 19 maps it to prompts).
 
+> **Decision precedence (2026-11-22):** This is an exploratory plan, not an instruction set. Its optional-login, 18+-only, and local-only system-of-record proposals are superseded. Follow the user's current requirements and [ADR-010](adr/ADR-010-authenticated-offline-account-model.md): verified accounts for new installs, Google and email/password, all-ages product direction with applicable consent safeguards, Supabase as cloud system of record, SQLite as offline working replica, and safe preservation/attachment of existing P0–P2 data. P3 team features remain planned, not implemented.
+
 ---
 
 ## How to read this document

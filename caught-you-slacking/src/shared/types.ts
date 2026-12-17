@@ -228,6 +228,7 @@ export interface DashboardData {
   todayPlan: DailyPlan;
   projects: ProjectRecord[];
   lastMood: MoodCheckin | null;
+  dashboardLayout?: import('./customization_presets.js').DashboardLayoutItem[];
 }
 
 export interface DailyReport {
@@ -1146,6 +1147,8 @@ export interface P2State {
   calendarEvents: Array<Record<string, unknown>>;
   customizationProfiles: Array<Record<string, unknown>>;
   activeCustomization: { id: string; name: string; config: Record<string, unknown> } | null;
+  dashboardLayout?: import('./customization_presets.js').DashboardLayoutItem[];
+  customizationUndoAvailable?: boolean;
   totals: { automations: number; websiteRules: number; browserEvents: number };
 }
 
@@ -1400,6 +1403,7 @@ export interface DatabaseBackupItem {
   createdAt: string;
   schemaVersion: number;
   isVerified?: boolean;
+  hasChecksumManifest?: boolean;
 }
 
 export interface BackupVerificationResult {
@@ -1407,7 +1411,9 @@ export interface BackupVerificationResult {
   integrity: string;
   tablesCount: number;
   schemaVersion: number;
+  migrationVersion?: number;
   sizeBytes: number;
+  checksumVerified?: boolean;
   error?: string;
 }
 
@@ -1417,6 +1423,11 @@ export interface StagedRestoreResult {
   stagedPath: string;
   message: string;
   requiresRestart: boolean;
+  confirmed?: boolean;
+  requiresConfirmation?: boolean;
+  recordCounts?: Record<string, number>;
+  migrationVersion?: number;
+  checksum?: string;
 }
 
 export interface DataExportPackage {
@@ -1729,7 +1740,7 @@ export interface P2ProtectionRuleInput {
   action: 'warn' | 'block' | 'allow';
   reason?: string;
 }
-export type ThemeMode = 'midnight' | 'warm' | 'forest' | 'lavender' | 'nord';
+export type ThemeMode = 'system' | 'light' | 'dark' | 'high-contrast' | 'midnight' | 'warm' | 'forest' | 'lavender' | 'nord';
 export type ScoutAppearance = 'classic' | 'fox' | 'owl' | 'robot';
 export type ScoutIdleAnimation = 'gentle' | 'playful' | 'minimal' | 'off';
 export type ScoutAnimationIntensity = 'full' | 'gentle' | 'none';
@@ -1757,6 +1768,10 @@ export interface CustomDurationPreset {
 export interface P2CustomizationConfig {
   theme: ThemeMode;
   accentColor: string;
+  dashboardLayout?: import('./customization_presets.js').DashboardLayoutItem[];
+  rolePresetId?: string | null;
+  workspaceSuggestion?: string | null;
+  ritualSuggestions?: string[];
   basecampEnvironment?: string | null;
 
   scoutScale: number; // 70 to 160
@@ -1814,6 +1829,10 @@ export interface P2CustomizationInput {
   name?: string;
   theme?: ThemeMode | string;
   accentColor?: string;
+  dashboardLayout?: import('./customization_presets.js').DashboardLayoutItem[];
+  rolePresetId?: string | null;
+  workspaceSuggestion?: string | null;
+  ritualSuggestions?: string[];
   basecampEnvironment?: string | null;
 
   scoutScale?: number;
@@ -1863,7 +1882,7 @@ export interface P2CustomizationInput {
 }
 
 export interface CustomizationPreviewDiff {
-  category: 'appearance' | 'scout' | 'durations' | 'notifications' | 'accessibility';
+  category: 'appearance' | 'scout' | 'durations' | 'notifications' | 'accessibility' | 'layout' | 'workflow';
   key: string;
   label: string;
   currentValue: unknown;
@@ -2021,6 +2040,11 @@ export interface CysApi {
   p2GetTaskCalendarSyncPreview(): Promise<TaskCalendarSyncItem[]>;
   p2SaveCustomization(input: P2CustomizationInput): Promise<P2CustomizationProfile>;
   p2ApplyCustomization(id: string): Promise<P2CustomizationProfile>;
+  p2PreviewRoleCustomizationPreset(id: string): Promise<{ preset: import('./customization_presets.js').RoleCustomizationPreset; preview: CustomizationPreview }>;
+  p2ApplyRoleCustomizationPreset(id: string): Promise<P2CustomizationProfile>;
+  p2UndoCustomizationPreset(): Promise<P2CustomizationProfile | null>;
+  p2GetDashboardLayout(): Promise<import('./customization_presets.js').DashboardLayoutItem[]>;
+  p2SaveDashboardLayout(layout: import('./customization_presets.js').DashboardLayoutItem[]): Promise<import('./customization_presets.js').DashboardLayoutItem[]>;
   p2DeleteCustomization(id: string): Promise<void>;
   p2RenameCustomization(id: string, name: string): Promise<P2CustomizationProfile>;
   p2DuplicateCustomization(id: string): Promise<P2CustomizationProfile>;
@@ -2041,6 +2065,7 @@ export interface CysApi {
   p2CreateDatabaseBackup(customPath?: string): Promise<string | null>;
   p2VerifyBackup(filePath: string): Promise<BackupVerificationResult>;
   p2StageDatabaseRestore(filePath?: string): Promise<StagedRestoreResult>;
+  p2ConfirmStagedRestore(): Promise<StagedRestoreResult>;
   p2CancelStagedRestore(): Promise<boolean>;
   getDashboard(): Promise<DashboardData>;
   getWorkspaceConfig(id?: string): Promise<WorkspaceConfig>;
@@ -2141,6 +2166,9 @@ export interface CysApi {
   onNavigate(callback: (page: string) => void): () => void;
   getSystemReadiness(): Promise<SystemReadiness>;
   getSanitizedDiagnostics(): Promise<string>;
+  getPerformanceDiagnostics(): Promise<PerformanceDiagnosticsSnapshot>;
+  exportDiagnosticBundle(): Promise<string | null>;
+  markDiagnosticsInteractive(): Promise<void>;
   getAppHealth?(): Promise<SystemReadiness>;
   getDiagnosticsPreview?(): Promise<string>;
   copyDiagnosticsReport?(): Promise<string>;
@@ -2221,6 +2249,20 @@ export interface SystemReadiness {
     trackingEnabled: boolean;
     captureWindowTitles: boolean;
   };
+}
+
+export interface PerformanceDiagnosticsSnapshot {
+  generatedAt: string;
+  appVersion: string;
+  runtime: { node: string; electron: string; platform: string; architecture: string; uptimeSeconds: number };
+  startup: { mainModuleToWindowReadyMs: number | null; mainModuleToInteractiveMs: number | null; interactiveBudgetMs: 2500; withinInteractiveBudget: boolean | null; phases: Record<string, number> };
+  processes: { mainMemoryMb: number; appWorkingSetMb: number; sampledCpuPercent: number | null; sampledCpuByProcessType: Record<string, number>; sampleCount: number; sampleWindowSeconds: number };
+  database: { sizeBytes: number; integrity: string; schemaVersion: number; tablesCount: number; queryPerformance: { sampleCount: number; totalQueries: number; over50Ms: number; maxMs: number; maxQueryLabel: string | null; p95Ms: number } };
+  monitorStatus: string;
+  extensionStatus: string;
+  calendarProviders: string[];
+  scheduler: Record<string, boolean>;
+  recentErrors: Array<{ at: string; source: string; kind: string; detail: 'redacted' }>;
 }
 
 export const ONBOARDING_STORAGE_STEP_KEY = 'cys_onboarding_step';

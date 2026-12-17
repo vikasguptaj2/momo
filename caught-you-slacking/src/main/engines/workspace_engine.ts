@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { access, stat } from 'node:fs/promises';
-import { extname, isAbsolute, basename } from 'node:path';
+import { extname, isAbsolute, win32 } from 'node:path';
 import os from 'node:os';
 import type {
   WorkspaceConfig,
@@ -742,7 +742,7 @@ export function captureWorkspaceStateSnapshot(
       appId: 'ide',
       label: preset.name || 'Primary application',
       executablePath: preset.idePath,
-      processName: basename(preset.idePath),
+      processName: win32.basename(preset.idePath),
       arguments: preset.launchArgs ? preset.launchArgs.split(' ').filter(Boolean) : [preset.projectPath],
       workingDirectory: preset.workingDirectory || preset.projectPath,
       targetDisplayIndex: 0,
@@ -757,7 +757,7 @@ export function captureWorkspaceStateSnapshot(
       appId: app.id,
       label: app.label,
       executablePath: app.executablePath,
-      processName: basename(app.executablePath),
+      processName: win32.basename(app.executablePath),
       arguments: app.arguments ?? [],
       workingDirectory: app.workingDirectory,
       targetDisplayIndex: app.targetDisplayIndex ?? 0,
@@ -898,7 +898,7 @@ export function exportWorkspaceProfile(
       }
       return {
         ...app,
-        executablePath: basename(app.executablePath),
+        executablePath: win32.basename(app.executablePath),
         workingDirectory: ''
       };
     });

@@ -1,8 +1,10 @@
 import Database from 'better-sqlite3';
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { app } from 'electron';
-import { join } from 'node:path';
-import { copyFileSync, existsSync, unlinkSync, mkdirSync, readdirSync, statSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
+import { copyFileSync, existsSync, unlinkSync, mkdirSync, readdirSync, statSync, openSync, readSync, closeSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { schema, appRules } from './schema.js';
 import { eq } from 'drizzle-orm';
 
@@ -30,7 +32,6 @@ CREATE TABLE IF NOT EXISTS p2_workspace_apps (
   health_check_target TEXT NOT NULL DEFAULT '', target_display_index INTEGER NOT NULL DEFAULT 0,
   enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_p2_workspace_apps ON p2_workspace_apps(preset_id,launch_order);
 CREATE TABLE IF NOT EXISTS user_profile (id TEXT PRIMARY KEY, preferred_name TEXT NOT NULL, user_type TEXT NOT NULL, current_goal TEXT NOT NULL, short_term_objective TEXT NOT NULL DEFAULT '', working_days_json TEXT NOT NULL, work_start_time TEXT NOT NULL, work_end_time TEXT NOT NULL, break_start_time TEXT NOT NULL, break_end_time TEXT NOT NULL, quiet_start_time TEXT NOT NULL, quiet_end_time TEXT NOT NULL, timezone TEXT NOT NULL, communication_style TEXT NOT NULL, interaction_frequency TEXT NOT NULL, default_focus_minutes INTEGER NOT NULL DEFAULT 25, default_break_minutes INTEGER NOT NULL DEFAULT 5, preferred_rhythm TEXT NOT NULL DEFAULT 'pomodoro', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS mood_checkins (id TEXT PRIMARY KEY, mood TEXT NOT NULL, energy INTEGER NOT NULL, motivation INTEGER NOT NULL, support_style TEXT NOT NULL, note TEXT NOT NULL, created_at TEXT NOT NULL, session_id TEXT, daily_plan_date TEXT, updated_at TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS daily_plan_items (date TEXT NOT NULL, task_id TEXT NOT NULL, kind TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, PRIMARY KEY(date, task_id));
@@ -38,8 +39,16 @@ CREATE TABLE IF NOT EXISTS session_reflections (id TEXT PRIMARY KEY, session_id 
 CREATE TABLE IF NOT EXISTS recovery_events (id TEXT PRIMARY KEY, focus_session_id TEXT, app_name TEXT NOT NULL, action TEXT NOT NULL, outcome TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS routines (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', steps_json TEXT NOT NULL, is_built_in INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS routine_runs (id TEXT PRIMARY KEY, routine_id TEXT NOT NULL, routine_name TEXT NOT NULL, steps_json TEXT NOT NULL, current_step_index INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, started_at TEXT NOT NULL, completed_at TEXT);
+CREATE TABLE IF NOT EXISTS breadcrumbs (id TEXT PRIMARY KEY, task_id TEXT, session_id TEXT, text TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS notification_history (id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, category TEXT NOT NULL DEFAULT 'system', dedupe_key TEXT, created_at TEXT NOT NULL, is_read INTEGER NOT NULL DEFAULT 0);
+CREATE VIRTUAL TABLE IF NOT EXISTS tasks_fts USING fts5(task_id UNINDEXED, title, description);
+`;
+
+const INDEX_DDL = `
+CREATE INDEX IF NOT EXISTS idx_p2_workspace_apps ON p2_workspace_apps(preset_id,launch_order);
 CREATE INDEX IF NOT EXISTS idx_routine_runs_status ON routine_runs(status, started_at);
 CREATE INDEX IF NOT EXISTS idx_activity_started ON activity_segments(started_at);
+CREATE INDEX IF NOT EXISTS idx_activity_analytics ON activity_segments(started_at, app_name, category, duration_seconds);
 CREATE INDEX IF NOT EXISTS idx_idle_started ON idle_segments(started_at);
 CREATE INDEX IF NOT EXISTS idx_focus_started ON focus_sessions(started_at);
 CREATE INDEX IF NOT EXISTS idx_break_started ON break_sessions(started_at);
@@ -51,11 +60,11 @@ CREATE INDEX IF NOT EXISTS idx_task_history_task ON task_history(task_id, create
 CREATE INDEX IF NOT EXISTS idx_mood_created ON mood_checkins(created_at);
 CREATE INDEX IF NOT EXISTS idx_recovery_created ON recovery_events(created_at);
 CREATE INDEX IF NOT EXISTS idx_plan_date ON daily_plan_items(date, sort_order);
-CREATE TABLE IF NOT EXISTS breadcrumbs (id TEXT PRIMARY KEY, task_id TEXT, session_id TEXT, text TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_breadcrumbs_task ON breadcrumbs(task_id, created_at);
-CREATE TABLE IF NOT EXISTS notification_history (id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, category TEXT NOT NULL DEFAULT 'system', dedupe_key TEXT, created_at TEXT NOT NULL, is_read INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS idx_notification_history_created ON notification_history(created_at);
-CREATE VIRTUAL TABLE IF NOT EXISTS tasks_fts USING fts5(task_id UNINDEXED, title, description);
+`;
+
+const FTS_TRIGGER_DDL = `
 CREATE TRIGGER IF NOT EXISTS trg_tasks_fts_insert AFTER INSERT ON tasks BEGIN
   INSERT INTO tasks_fts(task_id, title, description) VALUES (new.id, new.title, new.description);
 END;
@@ -67,6 +76,107 @@ CREATE TRIGGER IF NOT EXISTS trg_tasks_fts_delete AFTER DELETE ON tasks BEGIN
   DELETE FROM tasks_fts WHERE task_id = old.id;
 END;
 `;
+
+const CURRENT_SCHEMA_MIGRATION_VERSION = 7;
+const REQUIRED_RESTORE_TABLES = ['user_profile', 'tasks', 'projects', 'focus_sessions'];
+
+function sha256FileSync(filePath: string): string {
+  const fd = openSync(filePath, 'r');
+  const hash = createHash('sha256');
+  const buffer = Buffer.allocUnsafe(1024 * 1024);
+  try {
+    let bytesRead = 0;
+    do {
+      bytesRead = readSync(fd, buffer, 0, buffer.length, null);
+      if (bytesRead > 0) hash.update(buffer.subarray(0, bytesRead));
+    } while (bytesRead > 0);
+    return hash.digest('hex');
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function inspectRestoreCandidate(filePath: string): { valid: boolean; error?: string } {
+  let candidate: Database.Database | null = null;
+  try {
+    candidate = new Database(filePath, { readonly: true, fileMustExist: true });
+    const integrity = candidate.pragma('integrity_check', { simple: true });
+    if (integrity !== 'ok') return { valid: false, error: 'Staged database failed SQLite integrity_check.' };
+    const tables = (candidate.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map(row => row.name);
+    const missing = REQUIRED_RESTORE_TABLES.filter(name => !tables.includes(name));
+    if (missing.length) return { valid: false, error: `Staged database is missing required tables: ${missing.join(', ')}.` };
+    return { valid: true };
+  } catch (error) {
+    return { valid: false, error: error instanceof Error ? error.message : 'Could not inspect staged database.' };
+  } finally {
+    candidate?.close();
+  }
+}
+
+function hasActiveWork(db: Database.Database): boolean {
+  const tables = new Set((db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map(row => row.name));
+  for (const table of ['focus_sessions', 'break_sessions', 'routine_runs']) {
+    if (!tables.has(table)) continue;
+    const row = db.prepare(`SELECT 1 AS active FROM "${table}" WHERE status IN ('running','paused') LIMIT 1`).get();
+    if (row) return true;
+  }
+  return false;
+}
+
+export function applyStagedRestore(
+  stagedPath: string,
+  livePath: string,
+  postSwapValidator: (filePath: string) => { valid: boolean; error?: string } = inspectRestoreCandidate
+): { applied: true; preRestoreBackupPath: string | null } {
+  const stagedManifestPath = `${stagedPath}.sha256`;
+  if (existsSync(stagedManifestPath)) {
+    const expected = /^([a-f0-9]{64})(?:\s|$)/i.exec(readFileSync(stagedManifestPath, 'utf8').trim())?.[1]?.toLowerCase();
+    if (!expected || expected !== sha256FileSync(stagedPath)) throw new Error('Staged restore checksum does not match its manifest.');
+  }
+  const candidateCheck = inspectRestoreCandidate(stagedPath);
+  if (!candidateCheck.valid) throw new Error(candidateCheck.error || 'Staged database failed validation.');
+
+  const transactionId = randomUUID();
+  const replacementPath = `${livePath}.restore-${transactionId}.tmp`;
+  let preRestoreBackupPath: string | null = null;
+  try {
+    if (existsSync(livePath)) {
+      const live = new Database(livePath);
+      try {
+        if (hasActiveWork(live)) throw new Error('Restore application is blocked while a focus session, break, or routine is active.');
+        live.pragma('wal_checkpoint(TRUNCATE)');
+      } finally { live.close(); }
+      preRestoreBackupPath = `${livePath}.pre-restore-${new Date().toISOString().replaceAll(':', '-')}-${transactionId.slice(0, 8)}.bak`;
+      copyFileSync(livePath, preRestoreBackupPath);
+      writeFileSync(`${preRestoreBackupPath}.sha256`, `${sha256FileSync(preRestoreBackupPath)}  ${basename(preRestoreBackupPath)}\n`, 'utf8');
+    }
+
+    copyFileSync(stagedPath, replacementPath);
+    const replacementCheck = inspectRestoreCandidate(replacementPath);
+    if (!replacementCheck.valid) throw new Error(replacementCheck.error || 'Restore candidate failed validation before swap.');
+    for (const sidecar of [`${livePath}-wal`, `${livePath}-shm`]) if (existsSync(sidecar)) unlinkSync(sidecar);
+    renameSync(replacementPath, livePath);
+
+    const appliedCheck = postSwapValidator(livePath);
+    if (!appliedCheck.valid) {
+      if (!preRestoreBackupPath) throw new Error(appliedCheck.error || 'Restored database failed post-swap validation.');
+      const rollbackPath = `${livePath}.rollback-${transactionId}.tmp`;
+      copyFileSync(preRestoreBackupPath, rollbackPath);
+      renameSync(rollbackPath, livePath);
+      throw new Error(`Restored database failed post-swap validation and was rolled back: ${appliedCheck.error || 'integrity check failed'}`);
+    }
+
+    unlinkSync(stagedPath);
+    if (existsSync(stagedManifestPath)) unlinkSync(stagedManifestPath);
+    for (const sidecar of [`${stagedPath}-wal`, `${stagedPath}-shm`]) if (existsSync(sidecar)) unlinkSync(sidecar);
+    return { applied: true, preRestoreBackupPath };
+  } catch (error) {
+    if (existsSync(replacementPath)) {
+      try { unlinkSync(replacementPath); } catch {}
+    }
+    throw error;
+  }
+}
 
 export const DEFAULT_PROFILE = {
   id: 'local', preferred_name: 'Friend', user_type: 'custom', current_goal: '', short_term_objective: '', working_days_json: '[1,2,3,4,5]',
@@ -80,8 +190,14 @@ export class Storage {
   readonly filePath: string;
   readonly raw: Database.Database;
   readonly db: BetterSQLite3Database<typeof schema>;
+  private queryDurations: number[] = [];
+  private totalQueries = 0;
+  private slowQueries = 0;
+  private maximumQueryMs = 0;
+  private slowestQueryLabel: string | null = null;
 
   constructor(customPath?: string) {
+    const usesDefaultPath = !customPath;
     let path = customPath;
     if (!path) {
       try {
@@ -93,26 +209,87 @@ export class Storage {
     this.filePath = path;
 
     // A validated restore is staged by the user in-app and applied before SQLite opens on next launch.
-    if (path !== ':memory:') {
+    if (path !== ':memory:' && usesDefaultPath) {
       try {
         const restorePending = join(app.getPath('userData'), 'restore-pending.sqlite');
         if (existsSync(restorePending)) {
-          if (existsSync(path)) {
-            // Checkpoint the current WAL before preserving/replacing the database file.
-            const current = new Database(path);
-            try { current.pragma('wal_checkpoint(TRUNCATE)'); } finally { current.close(); }
-            copyFileSync(path, `${path}.pre-restore-${new Date().toISOString().replaceAll(':','-')}.bak`);
-          }
-          // A WAL/SHM from the previous database must never be replayed against the restored file.
-          for (const sidecar of [`${path}-wal`, `${path}-shm`]) if (existsSync(sidecar)) unlinkSync(sidecar);
-          copyFileSync(restorePending, path); unlinkSync(restorePending);
+          const result = applyStagedRestore(restorePending, path);
+          console.info(`[storage] Staged restore applied. Pre-restore backup: ${result.preRestoreBackupPath ?? 'none (new database)'}`);
+        } else {
+          const unconfirmedReview = join(app.getPath('userData'), 'restore-review.sqlite');
+          for (const stale of [unconfirmedReview, `${unconfirmedReview}.sha256`]) if (existsSync(stale)) unlinkSync(stale);
         }
-      } catch {
-        // Continue opening database even if staging path check encounters environment limitation
+      } catch (error) {
+        // The live file remains intact if validation or the atomic swap fails; retain the staged file for retry.
+        console.error('[storage] Staged restore was not applied; continuing with the existing database:', error);
       }
     }
 
-    this.raw = new Database(path);
+    const nativeDatabase = new Database(path);
+    const queryLabel = (sql: unknown): string => {
+      if (typeof sql !== 'string') return 'SQL statement';
+      const verb = /^\s*(SELECT|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|PRAGMA|REPLACE)/i.exec(sql)?.[1]?.toUpperCase() ?? 'SQL';
+      const table = /\b(?:FROM|INTO|UPDATE|TABLE)\s+["`[]?([a-zA-Z_][a-zA-Z0-9_]*)/i.exec(sql)?.[1];
+      return table ? `${verb} ${table}`.slice(0, 64) : verb;
+    };
+    const recordQuery = (startedAt: number, sql?: unknown) => {
+      const elapsed = Math.max(0, performance.now() - startedAt);
+      this.totalQueries += 1;
+      if (elapsed > 50) this.slowQueries += 1;
+      if (elapsed > this.maximumQueryMs) {
+        this.maximumQueryMs = elapsed;
+        this.slowestQueryLabel = queryLabel(sql);
+      }
+      this.queryDurations.push(elapsed);
+      if (this.queryDurations.length > 2048) this.queryDurations.shift();
+    };
+    const wrapStatement = (statement: Database.Statement, sql: string): Database.Statement => {
+      let proxy: Database.Statement;
+      proxy = new Proxy(statement, {
+        get: (target, property) => {
+          const member = Reflect.get(target, property, target);
+          if (typeof member !== 'function') return member;
+          if (property === 'get' || property === 'all' || property === 'run') {
+            return (...args: unknown[]) => {
+              const startedAt = performance.now();
+              try { return Reflect.apply(member, target, args); }
+              finally { recordQuery(startedAt, sql); }
+            };
+          }
+          if (property === 'iterate') {
+            return (...args: unknown[]) => {
+              const startedAt = performance.now();
+              const iterator = Reflect.apply(member, target, args) as IterableIterator<unknown>;
+              return (function* () {
+                try { yield* iterator; }
+                finally { recordQuery(startedAt, sql); }
+              })();
+            };
+          }
+          return (...args: unknown[]) => {
+            const result = Reflect.apply(member, target, args);
+            return result === target ? proxy : result;
+          };
+        }
+      }) as Database.Statement;
+      return proxy;
+    };
+    this.raw = new Proxy(nativeDatabase, {
+      get: (target, property) => {
+        if (property === 'prepare') return (sql: string) => wrapStatement(target.prepare(sql), sql);
+        if (property === 'exec' || property === 'pragma') {
+          const method = Reflect.get(target, property, target) as (...args: unknown[]) => unknown;
+          return (...args: unknown[]) => {
+            const startedAt = performance.now();
+            try { return Reflect.apply(method, target, args); }
+            finally { recordQuery(startedAt, args[0]); }
+          };
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+      set: (target, property, value) => Reflect.set(target, property, value, target)
+    }) as Database.Database;
     if (path !== ':memory:') {
       this.raw.pragma('journal_mode = WAL');
       try {
@@ -132,27 +309,6 @@ export class Storage {
     // Run versioned migrations idempotently
     this.runMigrations();
 
-    // Upgrade existing installs in place. New columns are nullable or have safe defaults.
-    this.ensureColumn('focus_sessions', 'workspace_run_id', 'TEXT');
-    this.ensureColumn('workspace_runs', 'config_snapshot_json', "TEXT NOT NULL DEFAULT '{}'");
-    this.ensureColumn('workspace_presets', 'is_archived', 'INTEGER NOT NULL DEFAULT 0');
-    this.ensureColumn('break_sessions', 'reflection_note', "TEXT NOT NULL DEFAULT ''");
-    this.ensureColumn('break_sessions', 'outcome', "TEXT NOT NULL DEFAULT 'rested'");
-    this.ensureColumn('tasks', 'description', "TEXT NOT NULL DEFAULT ''");
-    this.ensureColumn('tasks', 'project_id', 'TEXT');
-    this.ensureColumn('tasks', 'status', "TEXT NOT NULL DEFAULT 'todo'");
-    this.ensureColumn('tasks', 'priority', "TEXT NOT NULL DEFAULT 'medium'");
-    this.ensureColumn('tasks', 'estimated_minutes', 'INTEGER');
-    this.ensureColumn('tasks', 'due_at', 'TEXT');
-    this.ensureColumn('tasks', 'parent_task_id', 'TEXT');
-    this.ensureColumn('tasks', 'sort_order', 'INTEGER NOT NULL DEFAULT 0');
-    this.ensureColumn('tasks', 'is_archived', 'INTEGER NOT NULL DEFAULT 0');
-    this.ensureColumn('tasks', 'updated_at', "TEXT NOT NULL DEFAULT ''");
-    this.ensureColumn('mood_checkins', 'session_id', 'TEXT');
-    this.ensureColumn('mood_checkins', 'daily_plan_date', 'TEXT');
-    this.ensureColumn('mood_checkins', 'updated_at', "TEXT NOT NULL DEFAULT ''");
-    this.ensureColumn('session_reflections', 'next_action', "TEXT NOT NULL DEFAULT ''");
-    this.ensureColumn('session_reflections', 'updated_at', "TEXT NOT NULL DEFAULT ''");
     this.raw.exec("UPDATE tasks SET updated_at = created_at WHERE updated_at = '' OR updated_at IS NULL");
     this.raw.exec("UPDATE tasks SET status = 'completed' WHERE completed_at IS NOT NULL AND status = 'todo'");
     try {
@@ -171,35 +327,84 @@ export class Storage {
     this.seedProfile();
   }
 
+  getQueryPerformanceSnapshot(): { sampleCount: number; totalQueries: number; over50Ms: number; maxMs: number; maxQueryLabel: string | null; p95Ms: number } {
+    const ordered = [...this.queryDurations].sort((a, b) => a - b);
+    const p95Index = ordered.length ? Math.min(ordered.length - 1, Math.ceil(ordered.length * 0.95) - 1) : 0;
+    return {
+      sampleCount: ordered.length,
+      totalQueries: this.totalQueries,
+      over50Ms: this.slowQueries,
+      maxMs: Number(this.maximumQueryMs.toFixed(2)),
+      maxQueryLabel: this.slowestQueryLabel,
+      p95Ms: Number((ordered[p95Index] ?? 0).toFixed(2))
+    };
+  }
+
+  resetQueryPerformanceSnapshot(): void {
+    this.queryDurations = [];
+    this.totalQueries = 0;
+    this.slowQueries = 0;
+    this.maximumQueryMs = 0;
+    this.slowestQueryLabel = null;
+  }
+
   private runMigrations() {
-    this.raw.exec(`
-      CREATE TABLE IF NOT EXISTS schema_migrations (
-        version INTEGER PRIMARY KEY,
-        name TEXT NOT NULL,
-        applied_at TEXT NOT NULL
-      );
-    `);
-    this.raw.exec(DDL);
-    this.ensureColumn('user_profile', 'short_term_objective', "TEXT NOT NULL DEFAULT ''");
-    this.ensureColumn('user_profile', 'default_focus_minutes', "INTEGER NOT NULL DEFAULT 25");
-    this.ensureColumn('user_profile', 'default_break_minutes', "INTEGER NOT NULL DEFAULT 5");
-    this.ensureColumn('user_profile', 'preferred_rhythm', "TEXT NOT NULL DEFAULT 'pomodoro'");
-    const appliedRows = this.raw.prepare('SELECT version FROM schema_migrations').all() as Array<{ version: number }>;
-    const applied = new Set(appliedRows.map(r => r.version));
-    const migrations = [
-      { version: 1, name: 'core_schema' },
-      { version: 2, name: 'workspaces_and_profile' },
-      { version: 3, name: 'reflections_and_routines' },
-      { version: 4, name: 'indexes_and_columns' },
-      { version: 5, name: 'profile_preferences_p01' },
-      { version: 6, name: 'tasks_p02_enhancements' }
-    ];
-    for (const m of migrations) {
-      if (!applied.has(m.version)) {
-        this.raw.prepare('INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)')
-          .run(m.version, m.name, new Date().toISOString());
+    this.raw.transaction(() => {
+      this.raw.exec(`
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+          version INTEGER PRIMARY KEY,
+          name TEXT NOT NULL,
+          applied_at TEXT NOT NULL
+        );
+      `);
+      this.raw.exec(DDL);
+
+      // Add columns before creating indexes and triggers that depend on newer fields.
+      this.ensureColumn('focus_sessions', 'workspace_run_id', 'TEXT');
+      this.ensureColumn('workspace_runs', 'config_snapshot_json', "TEXT NOT NULL DEFAULT '{}'");
+      this.ensureColumn('workspace_presets', 'is_archived', 'INTEGER NOT NULL DEFAULT 0');
+      this.ensureColumn('break_sessions', 'reflection_note', "TEXT NOT NULL DEFAULT ''");
+      this.ensureColumn('break_sessions', 'outcome', "TEXT NOT NULL DEFAULT 'rested'");
+      this.ensureColumn('tasks', 'description', "TEXT NOT NULL DEFAULT ''");
+      this.ensureColumn('tasks', 'project_id', 'TEXT');
+      this.ensureColumn('tasks', 'status', "TEXT NOT NULL DEFAULT 'todo'");
+      this.ensureColumn('tasks', 'priority', "TEXT NOT NULL DEFAULT 'medium'");
+      this.ensureColumn('tasks', 'estimated_minutes', 'INTEGER');
+      this.ensureColumn('tasks', 'due_at', 'TEXT');
+      this.ensureColumn('tasks', 'parent_task_id', 'TEXT');
+      this.ensureColumn('tasks', 'sort_order', 'INTEGER NOT NULL DEFAULT 0');
+      this.ensureColumn('tasks', 'is_archived', 'INTEGER NOT NULL DEFAULT 0');
+      this.ensureColumn('tasks', 'updated_at', "TEXT NOT NULL DEFAULT ''");
+      this.ensureColumn('mood_checkins', 'session_id', 'TEXT');
+      this.ensureColumn('mood_checkins', 'daily_plan_date', 'TEXT');
+      this.ensureColumn('mood_checkins', 'updated_at', "TEXT NOT NULL DEFAULT ''");
+      this.ensureColumn('session_reflections', 'next_action', "TEXT NOT NULL DEFAULT ''");
+      this.ensureColumn('session_reflections', 'updated_at', "TEXT NOT NULL DEFAULT ''");
+      this.ensureColumn('user_profile', 'short_term_objective', "TEXT NOT NULL DEFAULT ''");
+      this.ensureColumn('user_profile', 'default_focus_minutes', 'INTEGER NOT NULL DEFAULT 25');
+      this.ensureColumn('user_profile', 'default_break_minutes', 'INTEGER NOT NULL DEFAULT 5');
+      this.ensureColumn('user_profile', 'preferred_rhythm', "TEXT NOT NULL DEFAULT 'pomodoro'");
+      this.ensureColumn('p2_workspace_apps', 'launch_order', 'INTEGER NOT NULL DEFAULT 0');
+
+      this.raw.exec(INDEX_DDL);
+      this.raw.exec(FTS_TRIGGER_DDL);
+
+      const appliedRows = this.raw.prepare('SELECT version FROM schema_migrations').all() as Array<{ version: number }>;
+      const applied = new Set(appliedRows.map(row => row.version));
+      const migrations = [
+        { version: 1, name: 'core_schema' },
+        { version: 2, name: 'workspaces_and_profile' },
+        { version: 3, name: 'reflections_and_routines' },
+        { version: 4, name: 'indexes_and_columns' },
+        { version: 5, name: 'profile_preferences_p01' },
+        { version: 6, name: 'tasks_p02_enhancements' },
+        { version: 7, name: 'activity_analytics_covering_index' }
+      ];
+      const insertMigration = this.raw.prepare('INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)');
+      for (const migration of migrations) {
+        if (!applied.has(migration.version)) insertMigration.run(migration.version, migration.name, new Date().toISOString());
       }
-    }
+    })();
   }
 
   private ensureColumn(table: string, column: string, definition: string) {
@@ -285,6 +490,9 @@ export class Storage {
       throw err;
     }
 
+    const checksum = sha256FileSync(target);
+    writeFileSync(`${target}.sha256`, `${checksum}  ${basename(target)}\n`, 'utf8');
+
     // Enforce retention policy on auto-backups in the default backups directory
     if (!destinationPath && existsSync(backupsDir)) {
       try {
@@ -299,6 +507,7 @@ export class Storage {
         if (files.length > retentionCount) {
           for (const oldFile of files.slice(retentionCount)) {
             try { unlinkSync(oldFile.path); } catch {}
+            try { unlinkSync(`${oldFile.path}.sha256`); } catch {}
           }
         }
       } catch {}
@@ -319,6 +528,20 @@ export class Storage {
     };
   }
 
+  async createScheduledBackupIfDue(nowMs = Date.now(), intervalMs = 24 * 60 * 60 * 1000) {
+    const backupsDir = this.getBackupsDir();
+    let latestAutomaticBackupMs = 0;
+    try {
+      for (const fileName of readdirSync(backupsDir)) {
+        if (!fileName.startsWith('caught-you-slacking-backup-') || !(fileName.endsWith('.sqlite') || fileName.endsWith('.db'))) continue;
+        const modifiedAt = statSync(join(backupsDir, fileName)).mtimeMs;
+        latestAutomaticBackupMs = Math.max(latestAutomaticBackupMs, modifiedAt);
+      }
+    } catch {}
+    if (latestAutomaticBackupMs && nowMs - latestAutomaticBackupMs < intervalMs) return null;
+    return this.createBackup(undefined, 10);
+  }
+
   listBackups() {
     const dir = this.getBackupsDir();
     if (!existsSync(dir)) return [];
@@ -333,6 +556,7 @@ export class Storage {
       createdAt: string;
       schemaVersion: number;
       isVerified?: boolean;
+      hasChecksumManifest?: boolean;
     }> = [];
 
     for (const f of files) {
@@ -341,12 +565,14 @@ export class Storage {
         const st = statSync(p);
         let schemaVer = 0;
         let isVerified = false;
+        let hasChecksumManifest = false;
         let candidate: Database.Database | null = null;
         try {
           candidate = new Database(p, { readonly: true, fileMustExist: true });
           const integrity = candidate.pragma('integrity_check', { simple: true });
           isVerified = integrity === 'ok';
           schemaVer = (candidate.pragma('schema_version', { simple: true }) as number) || 0;
+          hasChecksumManifest = existsSync(`${p}.sha256`);
         } catch {
           isVerified = false;
         } finally {
@@ -361,7 +587,8 @@ export class Storage {
           formattedSize: `${(st.size / 1024).toFixed(1)} KB`,
           createdAt: new Date(st.mtimeMs).toISOString(),
           schemaVersion: schemaVer,
-          isVerified
+          isVerified,
+          hasChecksumManifest
         });
       } catch {}
     }
@@ -384,6 +611,25 @@ export class Storage {
     let candidate: Database.Database | null = null;
     try {
       const st = statSync(filePath);
+      let checksumVerified = false;
+      const checksumPath = `${filePath}.sha256`;
+      if (existsSync(checksumPath)) {
+        const manifest = readFileSync(checksumPath, 'utf8').trim();
+        const expected = /^([a-f0-9]{64})(?:\s|$)/i.exec(manifest)?.[1]?.toLowerCase();
+        const actual = sha256FileSync(filePath);
+        if (!expected || expected !== actual) {
+          return {
+            valid: false,
+            integrity: 'checksum_mismatch',
+            tablesCount: 0,
+            schemaVersion: 0,
+            sizeBytes: st.size,
+            checksumVerified: false,
+            error: 'Backup checksum does not match its manifest.'
+          };
+        }
+        checksumVerified = true;
+      }
       candidate = new Database(filePath, { readonly: true, fileMustExist: true });
       const integrity = candidate.pragma('integrity_check', { simple: true });
       if (integrity !== 'ok') {
@@ -393,6 +639,7 @@ export class Storage {
           tablesCount: 0,
           schemaVersion: 0,
           sizeBytes: st.size,
+          checksumVerified,
           error: 'Integrity check failed: database file is corrupted.'
         };
       }
@@ -407,7 +654,25 @@ export class Storage {
           tablesCount: tables.length,
           schemaVersion: (candidate.pragma('schema_version', { simple: true }) as number) || 0,
           sizeBytes: st.size,
+          checksumVerified,
           error: `Not a valid CaughtYouSlacking database. Missing tables: ${missing.join(', ')}.`
+        };
+      }
+
+      let migrationVersion = 0;
+      if (tables.includes('schema_migrations')) {
+        migrationVersion = Number((candidate.prepare('SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations').get() as { version: number }).version) || 0;
+      }
+      if (migrationVersion > CURRENT_SCHEMA_MIGRATION_VERSION) {
+        return {
+          valid: false,
+          integrity: 'unsupported_schema_version',
+          tablesCount: tables.length,
+          schemaVersion: (candidate.pragma('schema_version', { simple: true }) as number) || 0,
+          migrationVersion,
+          sizeBytes: st.size,
+          checksumVerified,
+          error: `Backup uses database migration ${migrationVersion}, newer than this app supports (${CURRENT_SCHEMA_MIGRATION_VERSION}).`
         };
       }
 
@@ -417,7 +682,9 @@ export class Storage {
         integrity: 'ok',
         tablesCount: tables.length,
         schemaVersion,
-        sizeBytes: st.size
+        migrationVersion,
+        sizeBytes: st.size,
+        checksumVerified
       };
     } catch (err) {
       return {
@@ -426,6 +693,7 @@ export class Storage {
         tablesCount: 0,
         schemaVersion: 0,
         sizeBytes: 0,
+        checksumVerified: false,
         error: err instanceof Error ? err.message : 'Could not read backup file.'
       };
     } finally {
@@ -446,15 +714,91 @@ export class Storage {
       targetDir = process.cwd();
     }
 
-    const stagedPath = join(targetDir, 'restore-pending.sqlite');
-    copyFileSync(sourceFilePath, stagedPath);
+    const stagedPath = join(targetDir, 'restore-review.sqlite');
+    const candidatePath = join(targetDir, `restore-candidate-${randomUUID()}.sqlite`);
+    let stagedStorage: Storage | null = null;
+    try {
+      copyFileSync(sourceFilePath, candidatePath);
+      stagedStorage = new Storage(candidatePath);
+      stagedStorage.close();
+      stagedStorage = null;
+
+      for (const sidecar of [`${candidatePath}-wal`, `${candidatePath}-shm`]) if (existsSync(sidecar)) unlinkSync(sidecar);
+      const migratedCheck = this.verifyBackup(candidatePath);
+      if (!migratedCheck.valid) throw new Error(migratedCheck.error || 'Migrated restore candidate failed validation.');
+      let candidateDb: Database.Database | null = null;
+      let recordCounts: Record<string, number> = {};
+      try {
+        candidateDb = new Database(candidatePath, { readonly: true, fileMustExist: true });
+        const tableNames = (candidateDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{ name: string }>).map(row => row.name);
+        recordCounts = Object.fromEntries(tableNames.map(name => {
+          const escapedName = name.replaceAll('"', '""');
+          const row = candidateDb!.prepare(`SELECT COUNT(*) AS count FROM "${escapedName}"`).get() as { count: number };
+          return [name, Number(row.count) || 0];
+        }));
+      } finally {
+        candidateDb?.close();
+      }
+
+      const candidateChecksum = sha256FileSync(candidatePath);
+      const stagedTemporaryPath = `${stagedPath}.tmp`;
+      copyFileSync(candidatePath, stagedTemporaryPath);
+      writeFileSync(`${stagedTemporaryPath}.sha256`, `${sha256FileSync(stagedTemporaryPath)}  ${basename(stagedPath)}\n`, 'utf8');
+      renameSync(stagedTemporaryPath, stagedPath);
+      renameSync(`${stagedTemporaryPath}.sha256`, `${stagedPath}.sha256`);
+      unlinkSync(candidatePath);
+      return {
+        staged: true,
+        sourcePath: sourceFilePath,
+        stagedPath,
+        message: 'Backup validated, migrated in a staging database, and summarized. Review the table counts and confirm before it is applied on next launch.',
+        requiresRestart: false,
+        confirmed: false,
+        requiresConfirmation: true,
+        recordCounts,
+        migrationVersion: migratedCheck.migrationVersion ?? CURRENT_SCHEMA_MIGRATION_VERSION,
+        checksum: candidateChecksum
+      };
+    } catch (error) {
+      stagedStorage?.close();
+      for (const candidate of [candidatePath, `${candidatePath}-wal`, `${candidatePath}-shm`, `${stagedPath}.tmp`, `${stagedPath}.tmp.sha256`]) {
+        if (existsSync(candidate)) { try { unlinkSync(candidate); } catch {} }
+      }
+      throw error;
+    }
+
+  }
+
+  confirmRestore(reviewPath: string) {
+    let targetDir = '';
+    try {
+      targetDir = app.getPath('userData');
+    } catch {
+      targetDir = process.cwd();
+    }
+    const expectedReviewPath = join(targetDir, 'restore-review.sqlite');
+    if (resolve(reviewPath) !== resolve(expectedReviewPath)) throw new Error('The restore review candidate is no longer available. Review the backup again.');
+    const check = this.verifyBackup(expectedReviewPath);
+    if (!check.valid) throw new Error(check.error || 'The reviewed restore candidate is no longer valid.');
+
+    const pendingPath = join(targetDir, 'restore-pending.sqlite');
+    const pendingTemporaryPath = `${pendingPath}.tmp`;
+    copyFileSync(expectedReviewPath, pendingTemporaryPath);
+    writeFileSync(`${pendingTemporaryPath}.sha256`, `${sha256FileSync(pendingTemporaryPath)}  ${basename(pendingPath)}\n`, 'utf8');
+    renameSync(pendingTemporaryPath, pendingPath);
+    renameSync(`${pendingTemporaryPath}.sha256`, `${pendingPath}.sha256`);
+    for (const reviewedFile of [expectedReviewPath, `${expectedReviewPath}.sha256`]) if (existsSync(reviewedFile)) unlinkSync(reviewedFile);
 
     return {
       staged: true,
-      sourcePath: sourceFilePath,
-      stagedPath,
-      message: 'Backup validated and staged. A pre-restore safety copy will be created before applying. Quit and restart CaughtYouSlacking to finalize.',
-      requiresRestart: true
+      sourcePath: expectedReviewPath,
+      stagedPath: pendingPath,
+      message: 'Restore confirmed. Quit and restart CaughtYouSlacking to apply it atomically; a pre-restore copy will be kept.',
+      requiresRestart: true,
+      confirmed: true,
+      requiresConfirmation: false,
+      migrationVersion: check.migrationVersion ?? CURRENT_SCHEMA_MIGRATION_VERSION,
+      checksum: sha256FileSync(pendingPath)
     };
   }
 
@@ -465,16 +809,20 @@ export class Storage {
     } catch {
       targetDir = process.cwd();
     }
-    const stagedPath = join(targetDir, 'restore-pending.sqlite');
-    if (existsSync(stagedPath)) {
-      try {
-        unlinkSync(stagedPath);
-        return true;
-      } catch {
-        return false;
+    const stagedFiles = [join(targetDir, 'restore-pending.sqlite'), join(targetDir, 'restore-review.sqlite')];
+    let removed = false;
+    try {
+      for (const stagedPath of stagedFiles) {
+        for (const filePath of [stagedPath, `${stagedPath}.sha256`]) {
+          if (!existsSync(filePath)) continue;
+          unlinkSync(filePath);
+          removed = true;
+        }
       }
+      return removed;
+    } catch {
+      return false;
     }
-    return false;
   }
 
   close() {

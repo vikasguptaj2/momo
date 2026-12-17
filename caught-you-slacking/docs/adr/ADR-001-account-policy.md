@@ -1,9 +1,11 @@
 # ADR-001: Optional Accounts, Local Mode Completeness, and Age Gate
 
-**Status:** Proposed  
+**Status:** Superseded by [ADR-010](ADR-010-authenticated-offline-account-model.md)
 **Date:** 2026-11-21  
 **Deciders:** Vikas Gupta, Lead Architect  
 **Technical Scope:** Phase 4 (P3) Identity, Authentication, and Local Data Attachment  
+
+> Historical proposal only. The account and age decisions below were superseded by the user's direct clarifications on 2026-11-22. Use ADR-010 for current product requirements.
 
 ---
 

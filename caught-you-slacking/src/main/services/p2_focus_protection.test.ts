@@ -1,9 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import http from 'node:http';
 import { Storage } from '../database/storage.js';
 import { SettingsService } from './settings.js';
 import { P2Service } from './p2.js';
 import { BrowserBridgeService } from './browser_bridge.js';
+import { ActivityService } from './activity.js';
+import { FocusService } from './focus.js';
 import {
   isSystemExemptApp,
   evaluateAppProtection,
@@ -19,7 +21,7 @@ describe('P2.23 Advanced Focus Protection', () => {
   let settings: SettingsService;
   let bridge: BrowserBridgeService;
   const vault = { encrypt: (s: string) => s, decrypt: (s: string) => s };
-  const TEST_PORT = 47841; // Unique loopback port for unit tests
+  const TEST_PORT = 49123; // Kept outside the browser-awareness suite's 47839+ test port range
 
   beforeEach(async () => {
     storage = new Storage(':memory:');
@@ -219,6 +221,8 @@ describe('P2.23 Advanced Focus Protection', () => {
       p2.saveWebsiteRule({ domain: 'distraction.com', category: 'distracting', action: 'block' });
       const prof = p2.saveProtectionProfile({ name: 'Shield Test', mode: 'block-websites', enabled: true });
       p2.setProtectionEnabled(prof.id, true);
+      storage!.raw.prepare("INSERT INTO focus_sessions(id,task_title,started_at,planned_minutes,status) VALUES('focus-active','Focused work',?,25,'running')")
+        .run(new Date().toISOString());
 
       const res = await fetch(`http://127.0.0.1:${TEST_PORT}/api/rules`, {
         headers: { Authorization: `Bearer ${token}` }
@@ -229,6 +233,48 @@ describe('P2.23 Advanced Focus Protection', () => {
       expect(data.blockedDomains).toContain('distraction.com');
       expect(data.activeProfile?.name).toBe('Shield Test');
       expect(data.dnrRules.length).toBeGreaterThanOrEqual(1);
+    });
+
+    it('lifts website blocking as soon as the focus session ends', () => {
+      p2.saveWebsiteRule({ domain: 'focus-only.example', category: 'distracting', action: 'block' });
+      const profile = p2.saveProtectionProfile({ name: 'Focus only block', mode: 'block-websites', enabled: true });
+      p2.setProtectionEnabled(profile.id, true);
+      storage!.raw.prepare("INSERT INTO focus_sessions(id,task_title,started_at,planned_minutes,status) VALUES('focus-to-end','Focused work',?,25,'running')")
+        .run(new Date().toISOString());
+
+      expect(p2.getBrowserRules().blockedDomains).toContain('focus-only.example');
+      storage!.raw.prepare("UPDATE focus_sessions SET status='completed', ended_at=? WHERE id='focus-to-end'")
+        .run(new Date().toISOString());
+
+      const afterEnd = p2.getBrowserRules();
+      expect(afterEnd.blockedDomains).not.toContain('focus-only.example');
+      expect(afterEnd.dnrRules).toHaveLength(0);
+    });
+
+    it('pushes the updated rules to an open extension stream when focus ends', async () => {
+      p2.saveWebsiteRule({ domain: 'live-update.example', category: 'distracting', action: 'block' });
+      const profile = p2.saveProtectionProfile({ name: 'Live updates', mode: 'block-websites', enabled: true });
+      p2.setProtectionEnabled(profile.id, true);
+      storage!.raw.prepare("INSERT INTO focus_sessions(id,task_title,started_at,planned_minutes,status) VALUES('focus-stream','Focused work',?,25,'running')")
+        .run(new Date().toISOString());
+
+      const response = await fetch(`http://127.0.0.1:${TEST_PORT}/api/rules/stream`, {
+        headers: { Authorization: `Bearer ${p2.getPairingToken()}` }
+      });
+      const reader = response.body!.getReader();
+      const decoder = new TextDecoder();
+      const initial = decoder.decode((await reader.read()).value);
+      expect(initial).toContain('live-update.example');
+
+      storage!.raw.prepare("UPDATE focus_sessions SET status='completed', ended_at=? WHERE id='focus-stream'")
+        .run(new Date().toISOString());
+      bridge.notifyRulesChanged();
+
+      const update = decoder.decode((await reader.read()).value);
+      expect(update).toContain('data:');
+      expect(update).toContain('"blockedDomains":[]');
+      expect(update).toContain('"dnrRules":[]');
+      await reader.cancel();
     });
   });
 
@@ -250,6 +296,28 @@ describe('P2.23 Advanced Focus Protection', () => {
       const history = p2.getProtectionHistory({ eventType: 'override_emergency' });
       expect(history.length).toBe(1);
       expect(history[0]!.ruleReason).toBe('Urgent client call');
+    });
+
+    it('enforces a five-second reasoned override delay only for opted-in Strict protection', async () => {
+      const strict = p2.saveProtectionProfile({
+        name: 'Strict delay', mode: 'strict', enabled: true,
+        strictModeEnabled: true, strictModeAcknowledged: true
+      });
+      p2.setProtectionEnabled(strict.id, true);
+      vi.useFakeTimers();
+      try {
+        const completed = vi.fn();
+        const pending = p2.requestEmergencyOverride('Need urgent access', true, 10).then(result => { completed(); return result; });
+        await vi.advanceTimersByTimeAsync(4999);
+        expect(completed).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        const result = await pending;
+        expect(completed).toHaveBeenCalledOnce();
+        expect(result.isOverridden).toBe(true);
+        expect(result.reason).toBe('Need urgent access');
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('pauses and resumes protection cleanly via API', async () => {
@@ -300,8 +368,8 @@ describe('P2.23 Advanced Focus Protection', () => {
 
       // Without break: discord.exe is blocked under strict mode
       const resultBefore = p2.evaluateAppEnforcement('discord.exe');
-      expect(resultBefore.action).toBe('block');
-      expect(resultBefore.allowed).toBe(false);
+      expect(resultBefore.action).toBe('prompt');
+      expect(resultBefore.allowed).toBe(true);
 
       // Insert active break session
       storage!.raw.prepare(`
@@ -368,8 +436,8 @@ describe('P2.23 Advanced Focus Protection', () => {
 
       // Never force-kill unsaved work: shows prompt
       expect(evalRes.action).toBe('prompt');
-      expect(evalRes.allowed).toBe(false);
-      expect(evalRes.safeHandlingNotice).toContain('Protected from termination');
+      expect(evalRes.allowed).toBe(true);
+      expect(evalRes.safeHandlingNotice).toContain('application stays open');
     });
 
     it('defaults to non-destructive warning reminder when not in Strict Mode', () => {
@@ -391,6 +459,26 @@ describe('P2.23 Advanced Focus Protection', () => {
       expect(res.allowed).toBe(true);
       expect(res.action).toBe('warn');
       expect(res.reason).toContain('Non-destructive reminder');
+    });
+
+    it('routes strict app rules through a reminder and never closes or hides the foreground app', () => {
+      storage!.raw.prepare("UPDATE user_profile SET timezone='UTC', quiet_start_time='22:00', quiet_end_time='07:00'").run();
+      const profile = p2.saveProtectionProfile({ name: 'App prompt', mode: 'strict', strictModeEnabled: true, strictModeAcknowledged: true, enabled: true });
+      p2.setProtectionEnabled(profile.id, true);
+      p2.saveProtectionRule({ profileId: profile.id, entityType: 'application', pattern: 'game.exe', action: 'block' });
+
+      const focus = new FocusService(storage!, () => {});
+      focus.start({ taskTitle: 'Write report', plannedMinutes: 25 });
+      const reminders: string[] = [];
+      const activity = new ActivityService(storage!, settings, focus, (_app, message) => reminders.push(message), () => {}, () => {});
+      activity.setProtectionEvaluator((appName, title) => p2.evaluateAppEnforcement(appName, title, true));
+      activity.sample({ type: 'sample', timestamp: new Date().toISOString(), processName: 'game.exe', windowTitle: 'Game', idleSeconds: 0 });
+
+      expect(reminders).toHaveLength(1);
+      expect(reminders[0]).toContain('The app stays open');
+      const history = p2.getProtectionHistory({ limit: 10 });
+      expect(history.some(item => item.targetName === 'game.exe' && item.actionTaken === 'prompted')).toBe(true);
+      activity.flush();
     });
   });
 
@@ -478,7 +566,7 @@ describe('P2.23 Advanced Focus Protection', () => {
         reason: 'Gaming restricted during workday'
       });
 
-      // 1. Evaluate app enforcement -> logs block event
+      // 1. Evaluate app enforcement -> logs a reminder, because apps are never terminated
       p2.evaluateAppEnforcement('game.exe', 'Game Window');
 
       // 2. Pause protection -> logs pause event
@@ -493,7 +581,7 @@ describe('P2.23 Advanced Focus Protection', () => {
       const history = p2.getProtectionHistory({ limit: 50 });
       expect(history.length).toBeGreaterThanOrEqual(4);
 
-      expect(history.some(h => h.eventType === 'block' && h.targetName === 'game.exe')).toBe(true);
+      expect(history.some(h => h.eventType === 'warn' && h.actionTaken === 'prompted' && h.targetName === 'game.exe')).toBe(true);
       expect(history.some(h => h.eventType === 'pause')).toBe(true);
       expect(history.some(h => h.eventType === 'resume')).toBe(true);
       expect(history.some(h => h.eventType === 'override_emergency')).toBe(true);

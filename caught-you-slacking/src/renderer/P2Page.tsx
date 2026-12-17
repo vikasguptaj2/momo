@@ -20,6 +20,8 @@ import type {
   SoundLibraryChoice, NotificationStyle, NotificationFrequency,
   TextScaleLevel, ThemeMode
 } from '../shared/types.js';
+import { DEFAULT_DASHBOARD_LAYOUT, ROLE_CUSTOMIZATION_PRESETS, getAccentForeground, type DashboardLayoutItem, type DashboardWidgetId, type RoleCustomizationPresetId } from '../shared/customization_presets.js';
+import { applyThemePreferences } from './theme_preferences.js';
 
 type Tab = 'automation'|'workspace'|'browser'|'calendar'|'protection'|'analytics'|'customize';
 type Row = Record<string, unknown>;
@@ -31,7 +33,7 @@ const minutes=(n:number)=>`${Math.floor(n/60)}h ${n%60}m`;
 
 export default function P2Page(){
   const [tab,setTab]=useState<Tab>('automation');const [state,setState]=useState<P2State|null>(null);const [analytics,setAnalytics]=useState<P2Analytics|null>(null);const [presets,setPresets]=useState<WorkspacePreset[]>([]);const [days,setDays]=useState(30);const [busy,setBusy]=useState(false);const [message,setMessage]=useState('');const [error,setError]=useState('');
-  const load=async()=>{try{const [next,presetList]=await Promise.all([window.cys.p2GetState(),window.cys.listWorkspacePresets()]);setState(next);setPresets(presetList);const active=next.activeCustomization?.config;const root=document.documentElement;if(active){root.dataset.cysTheme=String(active.theme??'midnight');root.dataset.cysReducedMotion=String(Boolean(active.reducedMotion));if(active.accentColor)root.style.setProperty('--cys-accent',String(active.accentColor));root.dataset.focusMinutes=String(active.focusMinutes??50);root.dataset.breakMinutes=String(active.breakMinutes??10);}else{delete root.dataset.cysTheme;delete root.dataset.cysReducedMotion;delete root.dataset.focusMinutes;delete root.dataset.breakMinutes;root.style.removeProperty('--cys-accent');}setError('')}catch(e){setError(e instanceof Error?e.message:'Could not load P2 data.')}};
+  const load=async()=>{try{const [next,presetList]=await Promise.all([window.cys.p2GetState(),window.cys.listWorkspacePresets()]);setState(next);setPresets(presetList);const active=next.activeCustomization?.config;applyThemePreferences((active ?? {}) as Record<string, unknown>);const root=document.documentElement;root.dataset.cysReducedMotion=String(Boolean(active?.reducedMotion));root.dataset.focusMinutes=String(active?.focusMinutes??50);root.dataset.breakMinutes=String(active?.breakMinutes??10);setError('')}catch(e){setError(e instanceof Error?e.message:'Could not load P2 data.')}};
   const loadAnalytics=async(range: number | { days?: number; startDate?: string; endDate?: string } = days)=>{try{setAnalytics(await window.cys.p2GetAnalytics(range))}catch(e){setError(e instanceof Error?e.message:'Could not load analytics.')}};
   useEffect(()=>{void load();void loadAnalytics(30);},[]);
   const act=async(fn:()=>Promise<unknown>,success='Saved.'):Promise<boolean>=>{setBusy(true);setError('');setMessage('');try{await fn();await load();if(tab==='analytics')await loadAnalytics();setMessage(success);return true}catch(e){setError(e instanceof Error?e.message:'Action failed.');return false}finally{setBusy(false)}};
@@ -48,7 +50,7 @@ export default function P2Page(){
     {tab==='calendar'&&<CalendarTab state={state} busy={busy} act={act}/>}
     {tab==='protection'&&<ProtectionTab state={state} presets={presets} busy={busy} act={act}/>}
     {tab==='analytics'&&<AnalyticsTab analytics={analytics} days={days} setDays={setDays} loadAnalytics={loadAnalytics} busy={busy} act={act}/>}
-    {tab==='customize'&&<CustomizeTab state={state} busy={busy} act={act}/>}
+    {tab==='customize'&&<CustomizeTab state={state} busy={busy} act={act} setError={setError}/>}
     <div className="p2-footnote"><Shield size={14}/> Local-first by design. Browser tracking is opt-in. Application blocking never force-closes apps. Calendar access requires your own OAuth app registration.</div>
   </div>;
 }
@@ -1837,7 +1839,7 @@ function ProtectionTab({state,presets,busy,act}:{state:P2State;presets:Workspace
             <h3 style={{ margin: 0 }}>Emergency Focus Override</h3>
           </div>
           <p style={{ fontSize: '13px', lineHeight: '1.5', color: 'var(--text-muted)' }}>
-            This immediately suspends all focus protection, application reminders, and website blocking rules for 30 minutes. Use this when urgent real-world tasks or communication require immediate unblocked access.
+            This suspends focus protection, application reminders, and website blocking for 30 minutes. Your reason is saved in the local audit history. {activeProfile?.strict_mode_enabled ? 'Strict mode adds a five-second pause before the override takes effect.' : 'The emergency exit remains available without a delay.'}
           </p>
 
           <label style={{ display: 'block', margin: '12px 0 6px', fontSize: '12px' }}>
@@ -1865,7 +1867,7 @@ function ProtectionTab({state,presets,busy,act}:{state:P2State;presets:Workspace
               Cancel
             </button>
             <button className="button button-dark" style={{ background: '#da3633' }} disabled={!overrideAck || busy} onClick={() => void handleEmergencyOverride()}>
-              Confirm 30m Override
+              {activeProfile?.strict_mode_enabled ? 'Confirm 30m Override · 5 sec' : 'Confirm 30m Override'}
             </button>
           </div>
         </div>
@@ -2058,12 +2060,12 @@ function ProtectionTab({state,presets,busy,act}:{state:P2State;presets:Workspace
         </label>
         <label>Action
           <select value={action} onChange={e => setAction(e.target.value as typeof action)}>
-            <option value="block">Block target</option>
+            <option value="block">{entity === 'application' ? 'Prompt me (leave app open)' : 'Block website during focus'}</option>
             <option value="warn">Warn / Non-destructive reminder</option>
             <option value="allow">Allowlist (explicit permit)</option>
           </select>
         </label>
-        <label className="wide">Rule reason / explanation (shown on block screen)
+        <label className="wide">Rule reason / explanation (shown in the reminder or block page)
           <input
             value={ruleReason}
             onChange={e => setRuleReason(e.target.value)}
@@ -2092,8 +2094,8 @@ function ProtectionTab({state,presets,busy,act}:{state:P2State;presets:Workspace
               <div className="p2-row-main">
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                   <strong>{String(rule.pattern)}</strong>
-                  <span className={`p2-chip ${rule.action === 'block' ? 'failed' : (rule.action === 'allow' ? 'ok' : '')}`} style={{ fontSize: '10px' }}>
-                    {String(rule.action).toUpperCase()}
+                  <span className={`p2-chip ${rule.action === 'block' && rule.entity_type === 'website' ? 'failed' : (rule.action === 'allow' ? 'ok' : '')}`} style={{ fontSize: '10px' }}>
+                    {rule.entity_type === 'application' && rule.action === 'block' ? 'PROMPT' : String(rule.action).toUpperCase()}
                   </span>
                   <span className="p2-chip" style={{ fontSize: '10px' }}>{String(rule.entity_type)}</span>
                 </div>
@@ -2206,7 +2208,15 @@ function AnalyticsTab({analytics,days,setDays,loadAnalytics,busy,act}:{analytics
       const res = await window.cys.p2StageDatabaseRestore(filePath);
       setStagedRestoreInfo(res);
       await loadBackups();
-    }, 'Backup staged for next restart.');
+    }, 'Restore preview is ready. Review the table counts before confirming.');
+  };
+
+  const handleConfirmStagedRestore = async () => {
+    await act(async () => {
+      const confirmed = await window.cys.p2ConfirmStagedRestore();
+      setStagedRestoreInfo(confirmed);
+      await loadBackups();
+    }, 'Restore confirmed. It will apply after the app restarts.');
   };
 
   const handleCancelStagedRestore = async () => {
@@ -2648,12 +2658,27 @@ function AnalyticsTab({analytics,days,setDays,loadAnalytics,busy,act}:{analytics
           <div className="p2-callout" style={{ marginBottom: '16px', background: 'rgba(245, 158, 11, 0.1)', borderColor: '#f59e0b' }}>
             <AlertTriangle size={18} color="#f59e0b"/>
             <div>
-              <strong style={{ color: '#d97706' }}>Restore Staged on Next Startup</strong>
+              <strong style={{ color: '#d97706' }}>{stagedRestoreInfo.confirmed ? 'Restore Confirmed for Next Startup' : 'Review Restore Before Confirming'}</strong>
               <p style={{ margin: '2px 0 8px', fontSize: '12px' }}>
                 {stagedRestoreInfo.message}
               </p>
+              {stagedRestoreInfo.recordCounts && (
+                <details style={{ margin: '6px 0 10px', fontSize: '12px' }}>
+                  <summary style={{ cursor: 'pointer' }}>Preview {Object.values(stagedRestoreInfo.recordCounts).reduce((sum, count) => sum + count, 0).toLocaleString()} records across {Object.keys(stagedRestoreInfo.recordCounts).length} tables · migration v{stagedRestoreInfo.migrationVersion}</summary>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '3px 12px', maxHeight: '180px', overflowY: 'auto', marginTop: '8px' }}>
+                    {Object.entries(stagedRestoreInfo.recordCounts).sort(([a], [b]) => a.localeCompare(b)).map(([table, count]) => (
+                      <span key={table}>{table}: {count.toLocaleString()}</span>
+                    ))}
+                  </div>
+                </details>
+              )}
+              {stagedRestoreInfo.requiresConfirmation && (
+                <button className="button button-light" disabled={busy} onClick={() => void handleConfirmStagedRestore()} style={{ marginRight: '8px' }}>
+                  <CheckCircle2 size={14}/> Confirm restore
+                </button>
+              )}
               <button className="button button-ghost" onClick={() => void handleCancelStagedRestore()}>
-                Cancel staged restore
+                {stagedRestoreInfo.confirmed ? 'Cancel scheduled restore' : 'Discard restore preview'}
               </button>
             </div>
           </div>
@@ -2673,13 +2698,13 @@ function AnalyticsTab({analytics,days,setDays,loadAnalytics,busy,act}:{analytics
                       <span className="p2-chip" style={{ fontSize: '11px' }}>{b.formattedSize}</span>
                       {check ? (
                         <span className={`p2-chip ${check.valid ? 'ok' : 'failed'}`} style={{ fontSize: '10px' }}>
-                          {check.valid ? 'Integrity OK' : check.integrity}
+                          {check.valid ? (check.checksumVerified ? 'Integrity + SHA-256 OK' : 'Integrity OK · no checksum') : check.integrity}
                         </span>
                       ) : (
-                        b.isVerified && <span className="p2-chip ok" style={{ fontSize: '10px' }}>Verified</span>
+                        b.isVerified && <span className="p2-chip ok" style={{ fontSize: '10px' }}>{b.hasChecksumManifest ? 'Integrity verified · SHA-256 manifest' : 'Integrity verified'}</span>
                       )}
                     </div>
-                    <small>Created {shortDate(b.createdAt)} · Schema v{b.schemaVersion}</small>
+                    <small>Created {shortDate(b.createdAt)} · SQLite schema v{b.schemaVersion}</small>
                   </div>
 
                   <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
@@ -2687,7 +2712,7 @@ function AnalyticsTab({analytics,days,setDays,loadAnalytics,busy,act}:{analytics
                       className="button button-ghost"
                       disabled={busy}
                       onClick={() => void handleVerifyBackup(b.filePath, b.id)}
-                      title="Verify SQLite integrity check and table completeness"
+                      title="Verify SHA-256 checksum, SQLite integrity, and required table completeness"
                     >
                       <CheckCircle2 size={13}/> Verify
                     </button>
@@ -2696,7 +2721,7 @@ function AnalyticsTab({analytics,days,setDays,loadAnalytics,busy,act}:{analytics
                       className="button button-light"
                       disabled={busy}
                       onClick={() => void handleStageRestore(b.filePath)}
-                      title="Stage backup to be restored on next app launch"
+                      title="Migrate and preview this backup before you confirm restore"
                     >
                       <RefreshCw size={13}/> Stage restore
                     </button>
@@ -2711,7 +2736,7 @@ function AnalyticsTab({analytics,days,setDays,loadAnalytics,busy,act}:{analytics
   </>;
 }
 
-function CustomizeTab({state,busy,act}:{state:P2State;busy:boolean;act:(fn:()=>Promise<unknown>,success?:string)=>Promise<boolean>}){
+function CustomizeTab({state,busy,act,setError}:{state:P2State;busy:boolean;act:(fn:()=>Promise<unknown>,success?:string)=>Promise<boolean>;setError:(message:string)=>void}){
   // Profile Meta
   const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState('Balanced Productivity');
@@ -2760,6 +2785,14 @@ function CustomizeTab({state,busy,act}:{state:P2State;busy:boolean;act:(fn:()=>P
   const [textScale, setTextScale] = useState<TextScaleLevel>('standard');
   const [highContrast, setHighContrast] = useState(false);
   const [reducedMotion, setReducedMotion] = useState(false);
+  const [dashboardLayout, setDashboardLayout] = useState<DashboardLayoutItem[]>(state.dashboardLayout ?? DEFAULT_DASHBOARD_LAYOUT);
+  const [savedRolePresetId, setSavedRolePresetId] = useState<string | null>(null);
+  const [workspaceSuggestion, setWorkspaceSuggestion] = useState('');
+  const [ritualSuggestions, setRitualSuggestions] = useState<string[]>([]);
+  const [rolePresetId, setRolePresetId] = useState<RoleCustomizationPresetId>('student');
+  const [rolePresetDetails, setRolePresetDetails] = useState<(typeof ROLE_CUSTOMIZATION_PRESETS)[number] | null>(null);
+  const [roleUndoAvailable, setRoleUndoAvailable] = useState(false);
+  useEffect(() => setRoleUndoAvailable(Boolean(state.customizationUndoAvailable)), [state.customizationUndoAvailable]);
 
   // Placement & Precedence Status
   const [placementStatus, setPlacementStatus] = useState<ScoutPlacementStatus | null>(null);
@@ -2779,6 +2812,11 @@ function CustomizeTab({state,busy,act}:{state:P2State;busy:boolean;act:(fn:()=>P
 
   const profiles = state.customizationProfiles as Row[];
   const activeProfile = state.activeCustomization;
+
+  useEffect(() => {
+    const profileLayout = activeProfile?.config.dashboardLayout;
+    setDashboardLayout(Array.isArray(profileLayout) ? profileLayout as DashboardLayoutItem[] : state.dashboardLayout ?? DEFAULT_DASHBOARD_LAYOUT);
+  }, [activeProfile?.id, state.dashboardLayout]);
 
   const refreshPlacementAndEffective = async () => {
     try {
@@ -2802,6 +2840,10 @@ function CustomizeTab({state,busy,act}:{state:P2State;busy:boolean;act:(fn:()=>P
     try { cfg = JSON.parse(String(row.config_json ?? '{}')); } catch {}
 
     setTheme((cfg.theme as ThemeMode) || 'midnight');
+    if (Array.isArray(cfg.dashboardLayout)) setDashboardLayout(cfg.dashboardLayout as DashboardLayoutItem[]);
+    setSavedRolePresetId(typeof cfg.rolePresetId === 'string' ? cfg.rolePresetId : null);
+    setWorkspaceSuggestion(typeof cfg.workspaceSuggestion === 'string' ? cfg.workspaceSuggestion : '');
+    setRitualSuggestions(Array.isArray(cfg.ritualSuggestions) ? cfg.ritualSuggestions.map(String) : []);
     setAccentColor(cfg.accentColor || '#6366f1');
     setScoutScale(Number(cfg.scoutScale) || 100);
     setShowScout(cfg.showScout !== false);
@@ -2845,6 +2887,10 @@ function CustomizeTab({state,busy,act}:{state:P2State;busy:boolean;act:(fn:()=>P
       name,
       theme,
       accentColor,
+      dashboardLayout,
+      rolePresetId: savedRolePresetId,
+      workspaceSuggestion: workspaceSuggestion || null,
+      ritualSuggestions,
       scoutScale,
       showScout,
       scoutAppearance,
@@ -2894,21 +2940,59 @@ function CustomizeTab({state,busy,act}:{state:P2State;busy:boolean;act:(fn:()=>P
     }
   };
 
+  const handlePreviewRolePreset = async () => {
+    try {
+      const result = await window.cys.p2PreviewRoleCustomizationPreset(rolePresetId);
+      setRolePresetDetails(result.preset);
+      setPreviewModal(result.preview);
+      setPreviewTargetId(`role:${rolePresetId}`);
+    } catch (e) {
+      setRolePresetDetails(null);
+      setError(e instanceof Error ? e.message : 'Could not preview this role preset.');
+    }
+  };
+
+  const handleUndoRolePreset = async () => {
+    await act(async () => {
+      const restored = await window.cys.p2UndoCustomizationPreset();
+      applyThemePreferences((restored?.config ?? {}) as Record<string, unknown>);
+      setRoleUndoAvailable(false);
+      await refreshPlacementAndEffective();
+    }, 'Restored the previous active profile. Starter workspace and ritual were kept for review; no existing data was deleted.');
+  };
+
+  const persistDashboardLayout = async (next: DashboardLayoutItem[]) => {
+    setDashboardLayout(next);
+    await act(async () => {
+      const saved = await window.cys.p2SaveDashboardLayout(next);
+      setDashboardLayout(saved);
+    }, 'Dashboard layout saved.');
+  };
+
+  const moveDashboardWidget = (id: DashboardWidgetId, offset: -1 | 1) => {
+    const index = dashboardLayout.findIndex(item => item.id === id);
+    const target = index + offset;
+    if (index < 0 || target < 0 || target >= dashboardLayout.length) return;
+    const next = [...dashboardLayout];
+    [next[index], next[target]] = [next[target]!, next[index]!];
+    void persistDashboardLayout(next);
+  };
+
   const confirmApply = async () => {
     if (!previewTargetId) return;
     const id = previewTargetId;
     setPreviewModal(null);
     setPreviewTargetId(null);
     await act(async () => {
-      const applied = await window.cys.p2ApplyCustomization(id);
-      const root = document.documentElement;
-      if (applied.config) {
-        root.dataset.cysTheme = applied.config.theme || 'midnight';
-        root.dataset.cysReducedMotion = String(Boolean(applied.config.reducedMotion));
-        if (applied.config.accentColor) root.style.setProperty('--cys-accent', applied.config.accentColor);
-      }
+      const applied = id.startsWith('role:')
+        ? await window.cys.p2ApplyRoleCustomizationPreset(id.slice('role:'.length))
+        : await window.cys.p2ApplyCustomization(id);
+      applyThemePreferences(applied.config as unknown as Record<string, unknown>);
+      document.documentElement.dataset.cysReducedMotion = String(Boolean(applied.config.reducedMotion));
+      setDashboardLayout(Array.isArray(applied.config.dashboardLayout) ? applied.config.dashboardLayout : DEFAULT_DASHBOARD_LAYOUT);
+      if (id.startsWith('role:')) setRoleUndoAvailable(true);
       await refreshPlacementAndEffective();
-    }, 'Customization profile applied.');
+    }, id.startsWith('role:') ? 'Role preset applied with a new path-free workspace and starter ritual. Previous workspace, ritual, task, and history data was preserved.' : 'Customization profile applied.');
   };
 
   const handleAddPreset = () => {
@@ -2946,6 +3030,21 @@ function CustomizeTab({state,busy,act}:{state:P2State;busy:boolean;act:(fn:()=>P
       await refreshPlacementAndEffective();
     }, 'Scout position reset to safe default.');
   };
+
+  const resetAppearanceSection = () => { setTheme('system'); setAccentColor('#D6A84B'); };
+  const resetScoutSection = () => { setScoutScale(100); setShowScout(true); setScoutAppearance('classic'); setScoutAccessory('none'); setScoutIdleAnimation('gentle'); setScoutAnimationIntensity('full'); };
+  const resetSoundSection = () => { setSoundEnabled(true); setSoundLibrary('chime'); setFocusVolume(80); setBreakVolume(80); setDistractionVolume(80); setMilestoneVolume(90); setVoiceEnabled(false); setVoiceConsented(false); };
+  const resetDurationSection = () => {
+    setFocusMinutes(50); setBreakMinutes(10);
+    setDurationPresets([
+      { id: 'pomodoro', name: 'Pomodoro', focusMinutes: 25, breakMinutes: 5, isDefault: true },
+      { id: 'deep-work', name: 'Deep Work', focusMinutes: 50, breakMinutes: 10, isDefault: true },
+      { id: 'ultradian', name: 'Ultradian Sprint', focusMinutes: 90, breakMinutes: 20, isDefault: true },
+      { id: 'quick', name: 'Quick Sprint', focusMinutes: 15, breakMinutes: 3, isDefault: true }
+    ]);
+  };
+  const resetNotificationSection = () => { setNotificationStyle('banner'); setNotificationFrequency('all'); setQuietHoursEnabled(false); setQuietHoursStart('22:00'); setQuietHoursEnd('08:00'); setOsNotifications(true); setSessionEvents(true); setBreakEvents(true); setDistractionAlerts(true); setMilestoneAlerts(true); };
+  const resetAccessibilitySection = () => { setTextScale('standard'); setHighContrast(false); setReducedMotion(false); };
 
   const handleExportProfile = async (id?: string) => {
     await act(async () => {
@@ -3022,6 +3121,42 @@ function CustomizeTab({state,busy,act}:{state:P2State;busy:boolean;act:(fn:()=>P
       </div>
     </section>
 
+    <section className="panel p2-panel">
+      <div className="panel-heading">
+        <div><div className="eyebrow">ROLE STARTERS</div><h3>Start from a role preset</h3></div>
+        {roleUndoAvailable && <button className="button button-light" disabled={busy} onClick={() => void handleUndoRolePreset()}>Undo last preset</button>}
+      </div>
+      <div className="p2-form-grid">
+        <label className="wide">Choose a starting point
+          <select value={rolePresetId} onChange={event => { setRolePresetId(event.target.value as RoleCustomizationPresetId); setRolePresetDetails(null); }}>
+            {ROLE_CUSTOMIZATION_PRESETS.map(preset => <option key={preset.id} value={preset.id}>{preset.name}</option>)}
+          </select>
+        </label>
+        {(() => {
+          const preset = ROLE_CUSTOMIZATION_PRESETS.find(item => item.id === rolePresetId)!;
+          return <div className="wide p2-callout role-preset-preview">
+            <div><strong>{preset.description}</strong><p>Defaults: {preset.focusMinutes} min focus / {preset.breakMinutes} min break · Scout: {preset.scoutAppearance} · {preset.customDurations.map(item => `${item.name} ${item.focusMinutes}/${item.breakMinutes}`).join(' · ')}</p>
+              <p><strong>Workspace starter:</strong> {preset.workspaceSuggestion}</p>
+              <p><strong>Ritual steps:</strong> {preset.ritualSuggestions.join(' · ')}</p>
+              <small>Applying creates or reuses one path-free workspace and one work ritual for this role. App and project paths stay blank for you to choose. Reapplying preserves your edits; undo restores the previous active settings and keeps the starter records for review.</small>
+            </div>
+          </div>;
+        })()}
+        <div className="wide"><button className="button button-dark" disabled={busy} onClick={() => void handlePreviewRolePreset()}><Eye size={14}/> Preview role preset</button></div>
+      </div>
+    </section>
+
+    <section className="panel p2-panel">
+      <div className="panel-heading"><div><div className="eyebrow">DASHBOARD LAYOUT</div><h3>Choose what appears on Overview</h3></div><button className="button button-light" disabled={busy} onClick={() => void persistDashboardLayout(DEFAULT_DASHBOARD_LAYOUT.map(item => ({ ...item })))}>Reset dashboard layout</button></div>
+      <p className="small-muted">Move cards to reorder them and hide cards you do not use. At least one card stays visible.</p>
+      <div className="dashboard-layout-editor" role="list" aria-label="Overview dashboard cards">
+        {dashboardLayout.map((item, index) => <div className="dashboard-layout-row" role="listitem" key={item.id}>
+          <label><input type="checkbox" checked={item.visible} disabled={item.visible && dashboardLayout.filter(entry => entry.visible).length === 1} onChange={event => void persistDashboardLayout(dashboardLayout.map(entry => entry.id === item.id ? { ...entry, visible: event.target.checked } : entry))}/>{item.id === 'intentions' ? 'Intentions and open tasks' : item.id === 'stats' ? 'Today summary cards' : item.id === 'scout' ? 'Scout companion' : item.id === 'focus' ? 'Focus card' : item.id === 'activity' ? 'Recent activity' : 'Milestones'}</label>
+          <div><button className="button button-ghost" aria-label={`Move ${item.id} up`} disabled={busy || index === 0} onClick={() => moveDashboardWidget(item.id, -1)}><ArrowUp size={14}/></button><button className="button button-ghost" aria-label={`Move ${item.id} down`} disabled={busy || index === dashboardLayout.length - 1} onClick={() => moveDashboardWidget(item.id, 1)}><ArrowDown size={14}/></button></div>
+        </div>)}
+      </div>
+    </section>
+
     {/* CUSTOMIZATION EDITOR FORM */}
     <section className="panel p2-panel">
       <div className="panel-heading">
@@ -3043,14 +3178,19 @@ function CustomizeTab({state,busy,act}:{state:P2State;busy:boolean;act:(fn:()=>P
 
         {/* ENVIRONMENT & THEMES */}
         <div className="wide" style={{ marginTop: '8px' }}>
-          <h4 style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}>
-            <Palette size={16}/> Environment & Visual Theme
-          </h4>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <h4 style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}><Palette size={16}/> Environment & Visual Theme</h4>
+            <button className="button button-ghost" onClick={resetAppearanceSection}>Reset appearance</button>
+          </div>
         </div>
 
-        <label>Basecamp theme
+        <label>Theme
           <select value={theme} onChange={e => setTheme(e.target.value as ThemeMode)}>
-            <option value="midnight">Midnight Obsidian (Default Dark)</option>
+            <option value="system">Match Windows appearance</option>
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+            <option value="high-contrast">High contrast</option>
+            <option value="midnight">Midnight Obsidian (legacy palette)</option>
             <option value="warm">Warm Terracotta</option>
             <option value="forest">Emerald Forest</option>
             <option value="lavender">Deep Lavender</option>
@@ -3069,6 +3209,8 @@ function CustomizeTab({state,busy,act}:{state:P2State;busy:boolean;act:(fn:()=>P
                   backgroundColor: hex, border: accentColor === hex ? '2px solid white' : '1px solid rgba(255,255,255,0.2)',
                   cursor: 'pointer', padding: 0
                 }}
+                aria-label={`Use ${hex} accent with ${getAccentForeground(hex) === '#000000' ? 'black' : 'white'} text`}
+                aria-pressed={accentColor.toLowerCase() === hex.toLowerCase()}
                 onClick={() => setAccentColor(hex)}
               />
             ))}
@@ -3078,15 +3220,16 @@ function CustomizeTab({state,busy,act}:{state:P2State;busy:boolean;act:(fn:()=>P
               onChange={e => setAccentColor(e.target.value)}
               style={{ width: '32px', height: '26px', padding: 0, border: 'none', background: 'transparent', cursor: 'pointer' }}
             />
-            <span style={{ fontSize: '11px', color: 'var(--muted)', fontFamily: 'monospace' }}>{accentColor}</span>
+            <span style={{ fontSize: '11px', color: 'var(--muted)', fontFamily: 'monospace' }}>{accentColor} · text {getAccentForeground(accentColor).toUpperCase()}</span>
           </div>
         </label>
 
         {/* SCOUT COMPANION CUSTOMIZATION */}
         <div className="wide" style={{ marginTop: '16px', borderTop: '1px solid var(--border, rgba(255,255,255,0.06))', paddingTop: '16px' }}>
-          <h4 style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}>
-            <User size={16}/> Scout Companion Settings
-          </h4>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <h4 style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}><User size={16}/> Scout Companion Settings</h4>
+            <button className="button button-ghost" onClick={resetScoutSection}>Reset Scout</button>
+          </div>
         </div>
 
         <label>Character appearance
@@ -3135,6 +3278,9 @@ function CustomizeTab({state,busy,act}:{state:P2State;busy:boolean;act:(fn:()=>P
         </label>
 
         {/* Audio & Voice */}
+        <div className="wide" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <h4 style={{ margin: '8px 0' }}>Sound and voice</h4><button className="button button-ghost" onClick={resetSoundSection}>Reset sound</button>
+        </div>
         <label>Sound library
           <select value={soundLibrary} onChange={e => setSoundLibrary(e.target.value as SoundLibraryChoice)}>
             <option value="chime">Crystal Chime</option>
@@ -3210,9 +3356,7 @@ function CustomizeTab({state,busy,act}:{state:P2State;busy:boolean;act:(fn:()=>P
             <h4 style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: 0 }}>
               <Clock size={16}/> Focus & Break Duration Presets
             </h4>
-            <button className="button button-ghost" style={{ fontSize: '12px' }} onClick={() => setNewPresetOpen(true)}>
-              <Plus size={13}/> Add custom preset
-            </button>
+            <div style={{ display: 'flex', gap: '6px' }}><button className="button button-ghost" onClick={resetDurationSection}>Reset durations</button><button className="button button-ghost" style={{ fontSize: '12px' }} onClick={() => setNewPresetOpen(true)}><Plus size={13}/> Add custom preset</button></div>
           </div>
         </div>
 
@@ -3258,9 +3402,7 @@ function CustomizeTab({state,busy,act}:{state:P2State;busy:boolean;act:(fn:()=>P
 
         {/* NOTIFICATIONS & QUIET HOURS */}
         <div className="wide" style={{ marginTop: '16px', borderTop: '1px solid var(--border, rgba(255,255,255,0.06))', paddingTop: '16px' }}>
-          <h4 style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}>
-            <Shield size={16}/> Notification Styles & Quiet Hours
-          </h4>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}><h4 style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}><Shield size={16}/> Notification Styles & Quiet Hours</h4><button className="button button-ghost" onClick={resetNotificationSection}>Reset notifications</button></div>
         </div>
 
         <label>Notification style
@@ -3306,9 +3448,7 @@ function CustomizeTab({state,busy,act}:{state:P2State;busy:boolean;act:(fn:()=>P
 
         {/* ACCESSIBILITY (P1 INTEGRATED) */}
         <div className="wide" style={{ marginTop: '16px', borderTop: '1px solid var(--border, rgba(255,255,255,0.06))', paddingTop: '16px' }}>
-          <h4 style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}>
-            <Eye size={16}/> Global Accessibility Integration (P1)
-          </h4>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}><h4 style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}><Eye size={16}/> Global Accessibility Integration</h4><button className="button button-ghost" onClick={resetAccessibilitySection}>Reset accessibility</button></div>
         </div>
 
         <label>Text scaling
@@ -3327,6 +3467,7 @@ function CustomizeTab({state,busy,act}:{state:P2State;busy:boolean;act:(fn:()=>P
           <label><input type="checkbox" checked={reducedMotion} onChange={e => setReducedMotion(e.target.checked)}/> Reduced motion (suppresses bouncy animations)</label>
         </div>
 
+        <p className="wide small-muted">Section resets edit this profile draft. Save the profile to persist and apply those changes.</p>
         <div className="wide p2-form-actions" style={{ marginTop: '16px' }}>
           <button className="button button-dark" disabled={busy || !name.trim()} onClick={() => void handleSaveProfile()}>
             <Save size={15}/> {editingId ? 'Save changes to profile' : 'Save as new profile'}
@@ -3453,6 +3594,7 @@ function CustomizeTab({state,busy,act}:{state:P2State;busy:boolean;act:(fn:()=>P
               </div>
             </div>
           )}
+          {previewTargetId?.startsWith('role:') && <div className="p2-callout" style={{ marginBottom: 16 }}><strong>Starter records:</strong> Applying adds or reuses one workspace and one ritual. The workspace contains no executable or project paths. No existing records are changed or deleted; undo changes the active settings only.</div>}
 
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
             <button className="button button-ghost" onClick={() => { setPreviewModal(null); setPreviewTargetId(null); }}>

@@ -12,15 +12,17 @@ describe('P2.21 Browser Awareness & Local Loopback Bridge', () => {
   let settings: SettingsService;
   let bridge: BrowserBridgeService;
   const vault = { encrypt: (s: string) => s, decrypt: (s: string) => s };
-  const TEST_PORT = 47839; // Use unique port for unit tests to avoid collision
+  let testPort = 47839;
+  let nextTestPort = 47839;
 
   beforeEach(async () => {
+    testPort = nextTestPort++;
     storage = new Storage(':memory:');
     settings = new SettingsService(storage);
     // Explicitly set tracking to true for tests that require event recording
     settings.update({ trackingEnabled: true });
     p2 = new P2Service(storage.raw, vault);
-    bridge = new BrowserBridgeService(p2, settings, undefined, TEST_PORT);
+    bridge = new BrowserBridgeService(p2, settings, undefined, testPort);
     await bridge.start();
   });
 
@@ -36,7 +38,7 @@ describe('P2.21 Browser Awareness & Local Loopback Bridge', () => {
     it('binds strictly to loopback and returns valid bridge status', () => {
       const status = bridge.getStatus();
       expect(status.bound).toBe(true);
-      expect(status.port).toBe(TEST_PORT);
+      expect(status.port).toBe(testPort);
       expect(status.host).toBe('127.0.0.1');
       expect(status.paired).toBe(true);
       expect(status.trackingEnabled).toBe(true);
@@ -48,7 +50,7 @@ describe('P2.21 Browser Awareness & Local Loopback Bridge', () => {
       const result = await new Promise<{ status: number; body: string }>((resolve, reject) => {
         const req = http.request({
           hostname: '127.0.0.1',
-          port: TEST_PORT,
+          port: testPort,
           path: '/api/rules',
           method: 'GET',
           headers: {
@@ -70,7 +72,7 @@ describe('P2.21 Browser Awareness & Local Loopback Bridge', () => {
 
     it('rejects cross-origin requests from arbitrary web pages (CORS origin defense)', async () => {
       const token = p2.getPairingToken();
-      const res = await fetch(`http://127.0.0.1:${TEST_PORT}/api/rules`, {
+      const res = await fetch(`http://127.0.0.1:${testPort}/api/rules`, {
         headers: {
           Origin: 'https://malicious-website.com',
           Authorization: `Bearer ${token}`
@@ -85,7 +87,7 @@ describe('P2.21 Browser Awareness & Local Loopback Bridge', () => {
     it('allows extension origins with proper CORS headers', async () => {
       const token = p2.getPairingToken();
       const extensionOrigin = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop';
-      const res = await fetch(`http://127.0.0.1:${TEST_PORT}/api/rules`, {
+      const res = await fetch(`http://127.0.0.1:${testPort}/api/rules`, {
         headers: {
           Origin: extensionOrigin,
           Authorization: `Bearer ${token}`
@@ -98,11 +100,11 @@ describe('P2.21 Browser Awareness & Local Loopback Bridge', () => {
 
     it('rejects requests without or with invalid pairing token via timing-safe check', async () => {
       // Missing token
-      const res1 = await fetch(`http://127.0.0.1:${TEST_PORT}/api/rules`);
+      const res1 = await fetch(`http://127.0.0.1:${testPort}/api/rules`);
       expect(res1.status).toBe(401);
 
       // Invalid token
-      const res2 = await fetch(`http://127.0.0.1:${TEST_PORT}/api/rules`, {
+      const res2 = await fetch(`http://127.0.0.1:${testPort}/api/rules`, {
         headers: { Authorization: 'Bearer totally-invalid-token-12345' }
       });
       expect(res2.status).toBe(401);
@@ -112,7 +114,7 @@ describe('P2.21 Browser Awareness & Local Loopback Bridge', () => {
       const token = p2.getPairingToken();
       const hugeData = 'x'.repeat(70 * 1024); // 70 KB payload
 
-      const res = await fetch(`http://127.0.0.1:${TEST_PORT}/api/browser-event`, {
+      const res = await fetch(`http://127.0.0.1:${testPort}/api/browser-event`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -126,9 +128,49 @@ describe('P2.21 Browser Awareness & Local Loopback Bridge', () => {
       expect(data.error).toContain('limit');
     });
 
+    it('limits chunked UTF-8 JSON by encoded bytes and closes oversized requests', async () => {
+      const token = p2.getPairingToken();
+      const body = JSON.stringify({
+        domain: 'example.com',
+        durationSeconds: 60,
+        extra: '😀'.repeat(17_000)
+      });
+      expect(body.length).toBeLessThan(65_536);
+      expect(Buffer.byteLength(body, 'utf8')).toBeGreaterThan(65_536);
+
+      const result = await new Promise<{ status: number; connection: string | undefined; body: string }>((resolve, reject) => {
+        const req = http.request({
+          hostname: '127.0.0.1',
+          port: testPort,
+          path: '/api/browser-event',
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Transfer-Encoding': 'chunked',
+            Authorization: `Bearer ${token}`
+          }
+        }, res => {
+          let responseBody = '';
+          res.setEncoding('utf8');
+          res.on('data', chunk => { responseBody += chunk; });
+          res.on('end', () => resolve({
+            status: res.statusCode ?? 0,
+            connection: res.headers.connection,
+            body: responseBody
+          }));
+        });
+        req.on('error', reject);
+        req.end(body);
+      });
+
+      expect(result.status).toBe(413);
+      expect(result.connection).toBe('close');
+      expect(result.body).toContain('limit');
+    });
+
     it('gracefully detects and reports port conflict without crashing', async () => {
       // Start another bridge on the same port while current is running
-      const conflictBridge = new BrowserBridgeService(p2, settings, undefined, TEST_PORT);
+      const conflictBridge = new BrowserBridgeService(p2, settings, undefined, testPort);
       await conflictBridge.start();
 
       const status = conflictBridge.getStatus();
@@ -145,7 +187,7 @@ describe('P2.21 Browser Awareness & Local Loopback Bridge', () => {
       const oldToken = p2.getPairingToken();
 
       // Old token works
-      const res1 = await fetch(`http://127.0.0.1:${TEST_PORT}/api/rules`, {
+      const res1 = await fetch(`http://127.0.0.1:${testPort}/api/rules`, {
         headers: { Authorization: `Bearer ${oldToken}` }
       });
       expect(res1.status).toBe(200);
@@ -155,13 +197,13 @@ describe('P2.21 Browser Awareness & Local Loopback Bridge', () => {
       expect(newToken).not.toBe(oldToken);
 
       // Old token is immediately rejected
-      const res2 = await fetch(`http://127.0.0.1:${TEST_PORT}/api/rules`, {
+      const res2 = await fetch(`http://127.0.0.1:${testPort}/api/rules`, {
         headers: { Authorization: `Bearer ${oldToken}` }
       });
       expect(res2.status).toBe(401);
 
       // New token works
-      const res3 = await fetch(`http://127.0.0.1:${TEST_PORT}/api/rules`, {
+      const res3 = await fetch(`http://127.0.0.1:${testPort}/api/rules`, {
         headers: { Authorization: `Bearer ${newToken}` }
       });
       expect(res3.status).toBe(200);
@@ -170,7 +212,7 @@ describe('P2.21 Browser Awareness & Local Loopback Bridge', () => {
     it('unpairs browser via API endpoint and rotates token', async () => {
       const token = p2.getPairingToken();
 
-      const unpairRes = await fetch(`http://127.0.0.1:${TEST_PORT}/api/unpair`, {
+      const unpairRes = await fetch(`http://127.0.0.1:${testPort}/api/unpair`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` }
       });
@@ -181,7 +223,7 @@ describe('P2.21 Browser Awareness & Local Loopback Bridge', () => {
       expect(data.newToken).toBeDefined();
 
       // Prior token is rejected now
-      const testRes = await fetch(`http://127.0.0.1:${TEST_PORT}/api/rules`, {
+      const testRes = await fetch(`http://127.0.0.1:${testPort}/api/rules`, {
         headers: { Authorization: `Bearer ${token}` }
       });
       expect(testRes.status).toBe(401);
@@ -194,7 +236,7 @@ describe('P2.21 Browser Awareness & Local Loopback Bridge', () => {
       settings.update({ trackingEnabled: false });
 
       const token = p2.getPairingToken();
-      const res = await fetch(`http://127.0.0.1:${TEST_PORT}/api/browser-event`, {
+      const res = await fetch(`http://127.0.0.1:${testPort}/api/browser-event`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -221,7 +263,7 @@ describe('P2.21 Browser Awareness & Local Loopback Bridge', () => {
       const token = p2.getPairingToken();
       const started = new Date().toISOString();
 
-      const res = await fetch(`http://127.0.0.1:${TEST_PORT}/api/browser-event`, {
+      const res = await fetch(`http://127.0.0.1:${testPort}/api/browser-event`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -268,7 +310,7 @@ describe('P2.21 Browser Awareness & Local Loopback Bridge', () => {
         }
       ];
 
-      const res = await fetch(`http://127.0.0.1:${TEST_PORT}/api/browser-events`, {
+      const res = await fetch(`http://127.0.0.1:${testPort}/api/browser-events`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -304,7 +346,7 @@ describe('P2.21 Browser Awareness & Local Loopback Bridge', () => {
       };
 
       // First delivery
-      const res1 = await fetch(`http://127.0.0.1:${TEST_PORT}/api/browser-event`, {
+      const res1 = await fetch(`http://127.0.0.1:${testPort}/api/browser-event`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -317,7 +359,7 @@ describe('P2.21 Browser Awareness & Local Loopback Bridge', () => {
       expect(data1.duplicate).toBe(false);
 
       // Replay of same event (e.g. after network drop / reconnect)
-      const res2 = await fetch(`http://127.0.0.1:${TEST_PORT}/api/browser-event`, {
+      const res2 = await fetch(`http://127.0.0.1:${testPort}/api/browser-event`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -373,6 +415,8 @@ describe('P2.21 Browser Awareness & Local Loopback Bridge', () => {
         enabled: true
       }) as { id: string };
       p2.setProtectionEnabled(profile.id, true);
+      storage!.raw.prepare("INSERT INTO focus_sessions(id,task_title,started_at,planned_minutes,status) VALUES('exception-focus','Focused work',?,25,'running')")
+        .run(new Date().toISOString());
 
       // Before exception: reddit.com is in blockedDomains
       let rules = p2.getBrowserRules();
@@ -380,7 +424,7 @@ describe('P2.21 Browser Awareness & Local Loopback Bridge', () => {
       expect(rules.allowedDomains).not.toContain('reddit.com');
 
       // Create 15-minute temporary exception via HTTP endpoint
-      const res = await fetch(`http://127.0.0.1:${TEST_PORT}/api/exceptions`, {
+      const res = await fetch(`http://127.0.0.1:${testPort}/api/exceptions`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

@@ -268,6 +268,8 @@ describe('P2.24 Advanced Analytics and Data Portability', () => {
       // Seed config with pairing token
       storage!.raw.prepare("INSERT OR REPLACE INTO p2_config(key, value) VALUES('browser_pairing_token', 'super_secret_browser_token_789')").run();
       storage!.raw.prepare("INSERT OR REPLACE INTO p2_config(key, value) VALUES('theme', 'midnight')").run();
+      p2.configureCalendar('google', 'test-client-id.apps.googleusercontent.com');
+      p2.beginCalendarOAuth('google');
 
       const exported = p2.exportAllData();
 
@@ -286,6 +288,7 @@ describe('P2.24 Advanced Analytics and Data Portability', () => {
       const configs = exported.tables['p2_config'] as Array<{ key: string; value: string }>;
       const pairingTokenEntry = configs.find(c => c.key === 'browser_pairing_token');
       expect(pairingTokenEntry).toBeUndefined();
+      expect(configs.find(c => c.key === 'oauth_google')).toBeUndefined();
       const themeEntry = configs.find(c => c.key === 'theme');
       expect(themeEntry?.value).toBe('midnight');
     });
@@ -310,6 +313,33 @@ describe('P2.24 Advanced Analytics and Data Portability', () => {
       expect(csvTasks.startsWith('\uFEFF')).toBe(true);
       expect(csvTasks).toContain('variance_minutes');
       expect(csvTasks).toContain('Design Task');
+    });
+  });
+
+  describe('Custom analytics date range boundaries', () => {
+    it('includes the complete selected local day and excludes the next day in the profile timezone', () => {
+      storage!.raw.prepare("UPDATE user_profile SET timezone='Asia/Kolkata'").run();
+      storage!.raw.prepare("INSERT INTO focus_sessions(id, task_title, started_at, planned_minutes, accumulated_seconds, status) VALUES('last-minute', 'Late session', '2026-11-22T18:29:00.000Z', 25, 1500, 'completed')").run();
+      storage!.raw.prepare("INSERT INTO focus_sessions(id, task_title, started_at, planned_minutes, accumulated_seconds, status) VALUES('next-day', 'Next day session', '2026-11-22T18:30:00.000Z', 25, 1500, 'completed')").run();
+
+      const analytics = p2.getAnalytics({ startDate: '2026-11-22', endDate: '2026-11-22' });
+
+      expect(analytics.focus.sessions).toBe(1);
+      expect(analytics.focus.seconds).toBe(1500);
+      expect(analytics.days).toBe(1);
+    });
+
+    it('uses the correct local-day boundary across a daylight-saving transition', () => {
+      storage!.raw.prepare("UPDATE user_profile SET timezone='America/New_York'").run();
+      storage!.raw.prepare("INSERT INTO focus_sessions(id, task_title, started_at, planned_minutes, accumulated_seconds, status) VALUES('dst-before', 'Before local day', '2026-03-08T04:59:00.000Z', 25, 1500, 'completed')").run();
+      storage!.raw.prepare("INSERT INTO focus_sessions(id, task_title, started_at, planned_minutes, accumulated_seconds, status) VALUES('dst-during', 'During local day', '2026-03-08T07:00:00.000Z', 25, 1800, 'completed')").run();
+      storage!.raw.prepare("INSERT INTO focus_sessions(id, task_title, started_at, planned_minutes, accumulated_seconds, status) VALUES('dst-after', 'After local day', '2026-03-09T04:00:00.000Z', 25, 2100, 'completed')").run();
+
+      const analytics = p2.getAnalytics({ startDate: '2026-03-08', endDate: '2026-03-08' });
+
+      expect(analytics.focus.sessions).toBe(1);
+      expect(analytics.focus.seconds).toBe(1800);
+      expect(analytics.days).toBe(1);
     });
   });
 
@@ -398,6 +428,7 @@ describe('P2.24 Advanced Analytics and Data Portability', () => {
       const check = storage!.verifyBackup(backupPath);
       expect(check.valid).toBe(true);
       expect(check.integrity).toBe('ok');
+      expect(check.checksumVerified).toBe(true);
       expect(check.tablesCount).toBeGreaterThan(10);
 
       // Non-existent file
@@ -417,20 +448,96 @@ describe('P2.24 Advanced Analytics and Data Portability', () => {
       expect(invalidCheck.error).toContain('Missing tables: user_profile');
     });
 
+    it('rejects a database backup whose checksum no longer matches', async () => {
+      const backupPath = join(tempDir, 'checksum-backup.sqlite');
+      await storage!.createBackup(backupPath);
+      writeFileSync(`${backupPath}.sha256`, `${'0'.repeat(64)}  checksum-backup.sqlite\n`);
+
+      const check = storage!.verifyBackup(backupPath);
+
+      expect(check.valid).toBe(false);
+      expect(check.integrity).toBe('checksum_mismatch');
+    });
+
+    it('creates an integrity-checked online backup while the live database is receiving writes', async () => {
+      const backupPath = join(tempDir, 'concurrent-write-backup.sqlite');
+      const backupPromise = storage!.createBackup(backupPath);
+      const insert = storage!.raw.prepare("INSERT INTO tasks(id,title,status,priority,created_at) VALUES(?,?,'todo','medium',?)");
+      for (let index = 0; index < 40; index++) {
+        insert.run(`during-backup-${index}`, `Concurrent write ${index}`, new Date().toISOString());
+      }
+
+      await backupPromise;
+
+      const check = storage!.verifyBackup(backupPath);
+      expect(check.valid).toBe(true);
+      expect(check.checksumVerified).toBe(true);
+    });
+
     it('stages a valid restore candidate and provides restart instructions without corrupting live DB', async () => {
       const backupPath = join(tempDir, 'candidate.sqlite');
       await storage!.createBackup(backupPath);
 
       const staged = storage!.stageRestore(backupPath);
       expect(staged.staged).toBe(true);
-      expect(staged.requiresRestart).toBe(true);
-      expect(staged.message).toContain('restart CaughtYouSlacking to finalize');
+      expect(staged.requiresRestart).toBe(false);
+      expect(staged.confirmed).toBe(false);
+      expect(staged.recordCounts?.user_profile).toBe(1);
+      expect(staged.message).toContain('Review the table counts and confirm');
       expect(existsSync(staged.stagedPath)).toBe(true);
+
+      const confirmed = storage!.confirmRestore(staged.stagedPath);
+      expect(confirmed.confirmed).toBe(true);
+      expect(confirmed.requiresRestart).toBe(true);
+      expect(confirmed.stagedPath).not.toBe(staged.stagedPath);
+      expect(existsSync(confirmed.stagedPath)).toBe(true);
 
       // Can cancel staged restore cleanly
       const cancelled = storage!.cancelStagedRestore();
       expect(cancelled).toBe(true);
-      expect(existsSync(staged.stagedPath)).toBe(false);
+      expect(existsSync(confirmed.stagedPath)).toBe(false);
+    });
+
+    it('migrates an older backup inside staging before preparing the confirmation summary', async () => {
+      storage!.raw.prepare('DELETE FROM schema_migrations').run();
+      const backupPath = join(tempDir, 'older-backup.sqlite');
+      await storage!.createBackup(backupPath);
+
+      const staged = storage!.stageRestore(backupPath);
+
+      expect(staged.migrationVersion).toBe(7);
+      expect(staged.recordCounts?.user_profile).toBe(1);
+      expect(storage!.verifyBackup(staged.stagedPath).valid).toBe(true);
+      expect(storage!.cancelStagedRestore()).toBe(true);
+    });
+
+    it('blocks restore staging while focus, a break, or a routine is active', async () => {
+      const backupPath = join(tempDir, 'active-session-backup.sqlite');
+      await storage!.createBackup(backupPath);
+      storage!.raw.prepare("INSERT INTO focus_sessions(id, task_title, started_at, resumed_at, planned_minutes, status) VALUES('active', 'Active focus', ?, ?, 25, 'running')")
+        .run(new Date().toISOString(), new Date().toISOString());
+
+      expect(() => p2.stageDatabaseRestore(backupPath)).toThrow(/finish or end active focus, break, and routine sessions/i);
+    });
+
+    it('requires a second confirmation and rechecks active work before scheduling the restore', async () => {
+      const backupPath = join(tempDir, 'confirm-backup.sqlite');
+      await storage!.createBackup(backupPath);
+      const preview = p2.stageDatabaseRestore(backupPath);
+      expect(preview.requiresConfirmation).toBe(true);
+      expect(preview.confirmed).toBe(false);
+
+      storage!.raw.prepare("INSERT INTO focus_sessions(id, task_title, started_at, resumed_at, planned_minutes, status) VALUES('active-after-preview', 'Active focus', ?, ?, 25, 'running')")
+        .run(new Date().toISOString(), new Date().toISOString());
+      expect(() => p2.confirmStagedDatabaseRestore()).toThrow(/finish or end active focus, break, and routine sessions/i);
+
+      storage!.raw.prepare("UPDATE focus_sessions SET status='completed', resumed_at=NULL, ended_at=? WHERE id='active-after-preview'")
+        .run(new Date().toISOString());
+      const confirmed = p2.confirmStagedDatabaseRestore();
+      expect(confirmed.confirmed).toBe(true);
+      expect(confirmed.requiresRestart).toBe(true);
+      expect(confirmed.recordCounts?.user_profile).toBe(1);
+      p2.cancelStagedRestore();
     });
   });
 });

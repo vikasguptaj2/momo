@@ -166,6 +166,37 @@ export class WorkspaceService {
     return { ...config, id, updatedAt: new Date().toISOString(), isArchived: false, appRules: [] };
   }
 
+  /** Creates a stable, path-free starter for a role preset without replacing a user-edited copy. */
+  ensureRoleStarterPreset(
+    roleId: string,
+    roleName: string,
+    kind: NonNullable<WorkspaceConfig['kind']>,
+    focusMinutes: number,
+    breakMinutes: number,
+    scoutMode: WorkspaceConfig['scoutMode']
+  ): WorkspacePreset {
+    const safeRoleId = roleId.trim().toLowerCase().replace(/[^a-z0-9-]/g, '-');
+    if (!safeRoleId) throw new Error('Role starter id is invalid.');
+    const id = `cys-role-${safeRoleId}`;
+    const existing = this.storage.raw.prepare('SELECT id FROM workspace_presets WHERE id=?').get(id);
+    if (existing) return { ...this.getConfig(id), id, updatedAt: new Date().toISOString(), appRules: this.getAppRules(id) };
+
+    const template = WORKSPACE_TEMPLATES[kind] ?? WORKSPACE_TEMPLATES.custom;
+    const config: WorkspaceConfig = {
+      ...DEFAULT_WORKSPACE_CONFIG,
+      ...template,
+      id,
+      kind,
+      name: `${roleName} starter workspace`,
+      focusMinutes,
+      breakMinutes,
+      scoutMode,
+      idePath: '', projectPath: '', terminalPath: '', docsUrl: '', launchArgs: '', workingDirectory: ''
+    };
+    this.saveConfig(config);
+    return { ...config, id, updatedAt: new Date().toISOString(), isArchived: false, appRules: [] };
+  }
+
   createProfile(baseWorkspaceId: string, name: string, overrides: Partial<WorkspaceConfig> = {}): WorkspacePreset {
     const base = this.getConfig(baseWorkspaceId);
     const id = randomUUID();

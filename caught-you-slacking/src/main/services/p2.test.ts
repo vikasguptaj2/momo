@@ -27,10 +27,12 @@ describe('P2 local productivity services', () => {
     expect((state.browserEvents[0] as {category:string}).category).toBe('productive');
   });
   it('only exposes website block rules when a blocking profile is enabled', () => {
-    const p2 = service();
+    const db = new Database(':memory:'); dbs.push(db);
+    const p2 = new P2Service(db, { encrypt: value => Buffer.from(value).toString('base64'), decrypt: value => Buffer.from(value,'base64').toString('utf8') });
     p2.saveWebsiteRule({ domain:'social.example', category:'distracting', action:'block' });
     expect(p2.getBrowserRules().blockedDomains).toHaveLength(0);
     const profile = p2.saveProtectionProfile({ name:'Study', mode:'block-websites', enabled:true }) as {id:string};
+    db.prepare("INSERT INTO focus_sessions(id,task_title,started_at,planned_minutes,status) VALUES('focus-active','Study task',?,25,'running')").run(new Date().toISOString());
     expect(p2.getBrowserRules().blockedDomains).toContain('social.example');
     p2.setProtectionEnabled(profile.id,false);
     expect(p2.getBrowserRules().blockedDomains).toHaveLength(0);

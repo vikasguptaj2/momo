@@ -1,5 +1,5 @@
 import { app, ipcMain, BrowserWindow, dialog, shell, screen } from 'electron';
-import { writeFile, copyFile, readFile } from 'node:fs/promises';
+import { writeFile, copyFile, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { eq } from 'drizzle-orm';
@@ -53,10 +53,21 @@ export function registerIpc(services: IpcServices, broadcast: (channel: string, 
 
   // System readiness and diagnostics (P0.0 interfaces)
   ipcMain.handle('system:readiness', () => readiness.check());
-  ipcMain.handle('system:diagnostics', () => readiness.getSanitizedReport());
+  ipcMain.handle('system:diagnostics', () => readiness.getDiagnosticBundle());
+  ipcMain.handle('diagnostics:performance', () => readiness.getPerformanceDiagnostics());
+  ipcMain.handle('diagnostics:interactive', () => readiness.markUiInteractive());
+  ipcMain.handle('diagnostics:export', async event => {
+    const report = readiness.getDiagnosticBundle();
+    const parent = BrowserWindow.fromWebContents(event.sender);
+    const options = { title: 'Export sanitized diagnostic bundle', defaultPath: `cys-diagnostics-${new Date().toISOString().slice(0, 10)}.json`, filters: [{ name: 'JSON', extensions: ['json'] }] };
+    const result = parent ? await dialog.showSaveDialog(parent, options) : await dialog.showSaveDialog(options);
+    if (result.canceled || !result.filePath) return null;
+    await writeFile(result.filePath, report, 'utf8');
+    return result.filePath;
+  });
   ipcMain.handle('app:health', () => readiness.check());
-  ipcMain.handle('app:diagnostics:preview', () => readiness.getSanitizedReport());
-  ipcMain.handle('app:diagnostics:copy', () => readiness.getSanitizedReport());
+  ipcMain.handle('app:diagnostics:preview', () => readiness.getDiagnosticBundle());
+  ipcMain.handle('app:diagnostics:copy', () => readiness.getDiagnosticBundle());
   ipcMain.handle('monitor:health', () => monitor.getHealth());
   ipcMain.handle('monitor:status', () => monitor.getStatus());
   ipcMain.handle('monitor:last-sample', () => monitor.getLastSample());
@@ -275,7 +286,7 @@ export function registerIpc(services: IpcServices, broadcast: (channel: string, 
   ipcMain.handle('p2:protection-profile-delete', (_event, id: unknown) => { p2.deleteProtectionProfile(String(id)); refresh(); });
   ipcMain.handle('p2:protection-pause', (_event, minutes: unknown, reason?: unknown) => { const res = p2.pauseProtection(Number(minutes), typeof reason === 'string' ? reason : undefined); refresh(); return res; });
   ipcMain.handle('p2:protection-resume', () => { const res = p2.resumeProtection(); refresh(); return res; });
-  ipcMain.handle('p2:protection-override', (_event, reason: unknown, acknowledged: unknown, durationMinutes?: unknown) => { const res = p2.emergencyOverride(String(reason), Boolean(acknowledged), typeof durationMinutes === 'number' ? durationMinutes : undefined); refresh(); return res; });
+  ipcMain.handle('p2:protection-override', async (_event, reason: unknown, acknowledged: unknown, durationMinutes?: unknown) => { const res = await p2.requestEmergencyOverride(String(reason), Boolean(acknowledged), typeof durationMinutes === 'number' ? durationMinutes : undefined); refresh(); return res; });
   ipcMain.handle('p2:protection-state-get', () => p2.getProtectionState());
   ipcMain.handle('p2:protection-history-get', (_event, options?: unknown) => p2.getProtectionHistory(options as { profileId?: string; eventType?: string; limit?: number } | undefined));
   ipcMain.handle('p2:protection-app-evaluate', (_event, appName: unknown, windowTitle?: unknown, isProcessVerified?: unknown) => p2.evaluateAppEnforcement(String(appName), typeof windowTitle === 'string' ? windowTitle : undefined, typeof isProcessVerified === 'boolean' ? isProcessVerified : true));
@@ -331,6 +342,40 @@ export function registerIpc(services: IpcServices, broadcast: (channel: string, 
   ipcMain.handle('p2:customization-preview', (_event, target: unknown) => {
     return p2.previewCustomization(target as any);
   });
+  ipcMain.handle('p2:role-preset-preview', (_event, id: unknown) => p2.previewRoleCustomizationPreset(String(id)));
+  ipcMain.handle('p2:role-preset-apply', (_event, id: unknown) => {
+    const active = p2.applyRoleCustomizationPreset(String(id));
+    const config = active.config;
+    p1.savePreference('reducedMotion', Boolean(config.reducedMotion));
+    p1.savePreference('soundEnabled', Boolean(config.soundEnabled));
+    if (config.textScale) p1.savePreference('textScale', config.textScale);
+    if (typeof config.highContrast === 'boolean') p1.savePreference('highContrast', config.highContrast);
+    settings.update({ showCompanion: Boolean(config.showScout) });
+    companion.setScale(Number(config.scoutScale) || 100);
+    if (config.showScout) companion.open(); else companion.close();
+    refresh();
+    return active;
+  });
+  ipcMain.handle('p2:role-preset-undo', () => {
+    const active = p2.undoCustomizationPreset();
+    if (active) {
+      p1.savePreference('reducedMotion', Boolean(active.config.reducedMotion));
+      p1.savePreference('soundEnabled', Boolean(active.config.soundEnabled));
+      if (active.config.textScale) p1.savePreference('textScale', active.config.textScale);
+      if (typeof active.config.highContrast === 'boolean') p1.savePreference('highContrast', active.config.highContrast);
+      settings.update({ showCompanion: Boolean(active.config.showScout) });
+      companion.setScale(Number(active.config.scoutScale) || 100);
+      if (active.config.showScout) companion.open(); else companion.close();
+    }
+    refresh();
+    return active;
+  });
+  ipcMain.handle('p2:dashboard-layout-get', () => p2.getDashboardLayout());
+  ipcMain.handle('p2:dashboard-layout-save', (_event, layout: unknown) => {
+    const saved = p2.saveDashboardLayout(layout);
+    refresh();
+    return saved;
+  });
   ipcMain.handle('p2:customization-export', async (event, id?: unknown) => {
     const jsonStr = p2.exportCustomization(typeof id === 'string' ? id : undefined);
     const parent = BrowserWindow.fromWebContents(event.sender);
@@ -349,12 +394,14 @@ export function registerIpc(services: IpcServices, broadcast: (channel: string, 
         ? await dialog.showOpenDialog(parent, { title: 'Import Customization Profile', properties: ['openFile'], filters: [{ name: 'JSON', extensions: ['json'] }] })
         : await dialog.showOpenDialog({ title: 'Import Customization Profile', properties: ['openFile'], filters: [{ name: 'JSON', extensions: ['json'] }] });
       if (result.canceled || !result.filePaths?.[0]) throw new Error('Import canceled');
+      if ((await stat(result.filePaths[0])).size > 65_536) throw new Error('Customization profile package exceeds the 64 KB limit.');
       raw = await readFile(result.filePaths[0], 'utf8');
     } else if (raw.endsWith('.json') || raw.includes('/') || raw.includes('\\')) {
-      try {
+      let fileSize: number | null = null;
+      try { fileSize = (await stat(raw)).size; } catch { /* The input may be pasted JSON containing slashes. */ }
+      if (fileSize !== null) {
+        if (fileSize > 65_536) throw new Error('Customization profile package exceeds the 64 KB limit.');
         raw = await readFile(raw, 'utf8');
-      } catch {
-        // Keep raw as JSON string
       }
     }
     const profile = p2.importCustomization(raw);
@@ -532,6 +579,7 @@ export function registerIpc(services: IpcServices, broadcast: (channel: string, 
     }
     return p2.stageDatabaseRestore(source);
   });
+  ipcMain.handle('p2:backup-confirm-restore', () => p2.confirmStagedDatabaseRestore());
   ipcMain.handle('p2:backup-cancel-restore', () => p2.cancelStagedRestore());
 
   ipcMain.handle('workspace:get-config', (_event, id?: unknown) => workspace.getConfig(typeof id === 'string' ? id : undefined));
@@ -665,7 +713,8 @@ export function registerIpc(services: IpcServices, broadcast: (channel: string, 
       activeSession: focus.current(), activeBreak: breaks.current(), today: activity.todaySummary(), recentActivity: activity.getRecentActivity(8),
       rules: storage.db.select().from(appRules).all().map(x => ({ appName: x.appName, category: x.category as AppCategory, updatedAt: x.updatedAt })),
       milestones: milestones.list(), trackingEnabled: config.trackingEnabled, monitorStatus: monitor.getStatus(),
-      profile: productivity.getProfile(), todayPlan, projects: productivity.listProjects(), lastMood
+      profile: productivity.getProfile(), todayPlan, projects: productivity.listProjects(), lastMood,
+      dashboardLayout: p2.getDashboardLayout()
     };
   });
 

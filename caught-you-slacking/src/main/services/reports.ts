@@ -15,6 +15,8 @@ import type {
 } from '../../shared/types.js';
 import { getZonedDayRange, getZonedDateString, isValidIanaTimezone } from '../../shared/schedule.js';
 
+import { redactWorkspace } from './portable.js';
+
 export class ReportsService {
   constructor(
     private storage: Storage,
@@ -247,6 +249,7 @@ export class ReportsService {
       'tasks',
       'task_history',
       'daily_plan_items',
+      'breadcrumbs',
       'focus_sessions',
       'break_sessions',
       'activity_segments',
@@ -284,7 +287,7 @@ export class ReportsService {
             return !key.includes('token') && !key.includes('secret') && !key.includes('password') && !key.includes('auth');
           });
         } else {
-          data[table] = rows;
+          data[table] = redactWorkspace(table, rows);
         }
       } catch {
         data[table] = [];

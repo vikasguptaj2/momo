@@ -339,14 +339,14 @@ export function KeyboardShortcutsModal({
       items: [
         { keys: ['?'], description: 'Open this keyboard shortcuts cheat-sheet' },
         { keys: ['Escape'], description: 'Close modals, dismiss alerts, or cancel actions' },
-        { keys: ['Alt', '1'], description: 'Jump to Overview dashboard' },
+        { keys: ['Alt', '1'], description: 'Jump to Today' },
         { keys: ['Alt', '2'], description: 'Jump to Missions & project board' },
         { keys: ['Alt', '3'], description: 'Jump to Routines & check-ins' },
         { keys: ['Alt', '4'], description: 'Jump to Focus room' },
         { keys: ['Alt', '5'], description: 'Jump to Workspaces' },
         { keys: ['Alt', '6'], description: 'Jump to Scout companion page' },
         { keys: ['Alt', '7'], description: 'Jump to Scout Local Memory & Basecamp' },
-        { keys: ['Alt', '8'], description: 'Jump to Advanced productivity (P2)' }
+        { keys: ['Alt', '8'], description: 'Jump to reminders and automation' }
       ]
     },
     {
@@ -355,6 +355,7 @@ export function KeyboardShortcutsModal({
       items: [
         { keys: ['Space'], description: 'Pause or resume active focus session (when not in a text box)' },
         { keys: ['Alt', 'T'], description: 'Toggle activity tracking on or off' },
+        { keys: ['Alt', 'M'], description: 'Hold to speak while chatting with Scout' },
         { keys: ['Alt', 'C'], description: 'Open or focus floating Scout companion window' }
       ]
     },

@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto';
 import { randomUUID } from 'node:crypto';
 import { schema, appRules } from './schema.js';
 import { eq } from 'drizzle-orm';
+import { discardScratch, protectBackup, scratchPath, withUnlockedBackup, type StorageAccount } from './protected_backup.js';
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active', color TEXT NOT NULL DEFAULT '#D6A84B', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
@@ -49,6 +50,7 @@ CREATE INDEX IF NOT EXISTS idx_p2_workspace_apps ON p2_workspace_apps(preset_id,
 CREATE INDEX IF NOT EXISTS idx_routine_runs_status ON routine_runs(status, started_at);
 CREATE INDEX IF NOT EXISTS idx_activity_started ON activity_segments(started_at);
 CREATE INDEX IF NOT EXISTS idx_activity_analytics ON activity_segments(started_at, app_name, category, duration_seconds);
+CREATE INDEX IF NOT EXISTS idx_activity_totals ON activity_segments(app_name, category, started_at, duration_seconds);
 CREATE INDEX IF NOT EXISTS idx_idle_started ON idle_segments(started_at);
 CREATE INDEX IF NOT EXISTS idx_focus_started ON focus_sessions(started_at);
 CREATE INDEX IF NOT EXISTS idx_break_started ON break_sessions(started_at);
@@ -61,6 +63,7 @@ CREATE INDEX IF NOT EXISTS idx_mood_created ON mood_checkins(created_at);
 CREATE INDEX IF NOT EXISTS idx_recovery_created ON recovery_events(created_at);
 CREATE INDEX IF NOT EXISTS idx_plan_date ON daily_plan_items(date, sort_order);
 CREATE INDEX IF NOT EXISTS idx_breadcrumbs_task ON breadcrumbs(task_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_breadcrumbs_session ON breadcrumbs(session_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_notification_history_created ON notification_history(created_at);
 `;
 
@@ -79,6 +82,26 @@ END;
 
 const CURRENT_SCHEMA_MIGRATION_VERSION = 7;
 const REQUIRED_RESTORE_TABLES = ['user_profile', 'tasks', 'projects', 'focus_sessions'];
+
+function databaseOwner(db: Database.Database) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='account_binding'").get()) return null;
+  const row = db.prepare('SELECT replica FROM account_binding WHERE id=1').get() as { replica: string } | undefined;
+  if (!row?.replica) throw new Error('Missing account binding.');
+  return row.replica;
+}
+
+/** Only recognize the original, unbound app database as a pre-account installation. */
+export function hasDeviceProfile(root: string): boolean {
+  const path = join(root, 'caught-you-slacking.sqlite');
+  if (!existsSync(path)) return false;
+  let db: Database.Database | undefined;
+  try {
+    db = new Database(path, { readonly: true, fileMustExist: true });
+    const check = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
+    return !databaseOwner(db) && ['user_settings', 'tasks', 'focus_sessions'].every(name => check.get(name));
+  } catch { return false; }
+  finally { db?.close(); }
+}
 
 function sha256FileSync(filePath: string): string {
   const fd = openSync(filePath, 'r');
@@ -196,9 +219,17 @@ export class Storage {
   private maximumQueryMs = 0;
   private slowestQueryLabel: string | null = null;
 
-  constructor(customPath?: string) {
+  constructor(customPath?: string, private readonly account?: StorageAccount) {
+    if (account) mkdirSync(account.directory, { recursive: true });
     const usesDefaultPath = !customPath;
+    if (account && usesDefaultPath) {
+      // A hard shutdown may have interrupted an encrypted backup or restore preview.
+      for (const file of readdirSync(account.directory)) {
+        if (/^recovery-[0-9a-f-]{36}\.tmp(?:-wal|-shm|-journal)?$/.test(file)) unlinkSync(join(account.directory, file));
+      }
+    }
     let path = customPath;
+    if (!path && account) path = join(account.directory, 'caught-you-slacking.sqlite');
     if (!path) {
       try {
         path = join(app.getPath('userData'), 'caught-you-slacking.sqlite');
@@ -211,12 +242,15 @@ export class Storage {
     // A validated restore is staged by the user in-app and applied before SQLite opens on next launch.
     if (path !== ':memory:' && usesDefaultPath) {
       try {
-        const restorePending = join(app.getPath('userData'), 'restore-pending.sqlite');
+        const root = account?.directory ?? app.getPath('userData');
+        const restorePending = join(root, 'restore-pending.sqlite');
         if (existsSync(restorePending)) {
+          const check = this.verifyBackup(restorePending);
+          if (!check.valid) throw new Error(check.error);
           const result = applyStagedRestore(restorePending, path);
           console.info(`[storage] Staged restore applied. Pre-restore backup: ${result.preRestoreBackupPath ?? 'none (new database)'}`);
         } else {
-          const unconfirmedReview = join(app.getPath('userData'), 'restore-review.sqlite');
+          const unconfirmedReview = join(root, 'restore-review.sqlite');
           for (const stale of [unconfirmedReview, `${unconfirmedReview}.sha256`]) if (existsSync(stale)) unlinkSync(stale);
         }
       } catch (error) {
@@ -225,7 +259,20 @@ export class Storage {
       }
     }
 
+    const newFile = path === ':memory:' || !existsSync(path);
     const nativeDatabase = new Database(path);
+    try {
+      if (newFile && account) {
+        nativeDatabase.transaction(() => {
+          nativeDatabase.exec('CREATE TABLE account_binding(id INTEGER PRIMARY KEY CHECK(id=1), replica TEXT NOT NULL)');
+          nativeDatabase.prepare('INSERT INTO account_binding VALUES(1, ?)').run(account.replica);
+        })();
+      }
+      if (databaseOwner(nativeDatabase) !== (account?.replica ?? null)) throw new Error('Local data belongs to a different profile.');
+    } catch (error) {
+      nativeDatabase.close();
+      throw error;
+    }
     const queryLabel = (sql: unknown): string => {
       if (typeof sql !== 'string') return 'SQL statement';
       const verb = /^\s*(SELECT|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|PRAGMA|REPLACE)/i.exec(sql)?.[1]?.toUpperCase() ?? 'SQL';
@@ -439,7 +486,7 @@ export class Storage {
   getBackupsDir(): string {
     let dir = '';
     try {
-      dir = join(app.getPath('userData'), 'backups');
+      dir = join(this.account?.directory ?? app.getPath('userData'), 'backups');
     } catch {
       dir = join(process.cwd(), '.backups');
     }
@@ -451,8 +498,10 @@ export class Storage {
 
   async createBackup(destinationPath?: string, retentionCount = 10) {
     const backupsDir = this.getBackupsDir();
-    const nowIso = new Date().toISOString().replaceAll(':', '-').slice(0, 19);
-    const target = destinationPath || join(backupsDir, `caught-you-slacking-backup-${nowIso}.sqlite`);
+    const nowIso = new Date().toISOString().replaceAll(':', '-') + '-' + randomUUID().slice(0, 8);
+    const protectedAccount = destinationPath ? undefined : this.account;
+    const extension = protectedAccount ? '.bak' : '.sqlite';
+    const target = destinationPath || join(backupsDir, `caught-you-slacking-backup-${nowIso}${extension}`);
 
     if (!this.raw.open) {
       return {
@@ -472,8 +521,10 @@ export class Storage {
       this.raw.pragma('wal_checkpoint(PASSIVE)');
     } catch {}
 
+    const pending = protectedAccount ? scratchPath(protectedAccount) : target;
     try {
-      await this.raw.backup(target);
+      await this.raw.backup(pending);
+      if (protectedAccount) await protectBackup(protectedAccount, pending, target);
     } catch (err) {
       if (!this.raw.open) {
         return {
@@ -488,6 +539,8 @@ export class Storage {
         };
       }
       throw err;
+    } finally {
+      if (protectedAccount) discardScratch(pending);
     }
 
     const checksum = sha256FileSync(target);
@@ -497,7 +550,7 @@ export class Storage {
     if (!destinationPath && existsSync(backupsDir)) {
       try {
         const files = readdirSync(backupsDir)
-          .filter(f => f.startsWith('caught-you-slacking-backup-') && (f.endsWith('.sqlite') || f.endsWith('.db')))
+          .filter(f => f.startsWith('caught-you-slacking-backup-') && /\.(sqlite|db|bak)$/.test(f))
           .map(f => {
             const p = join(backupsDir, f);
             return { path: p, mtime: statSync(p).mtimeMs };
@@ -533,7 +586,7 @@ export class Storage {
     let latestAutomaticBackupMs = 0;
     try {
       for (const fileName of readdirSync(backupsDir)) {
-        if (!fileName.startsWith('caught-you-slacking-backup-') || !(fileName.endsWith('.sqlite') || fileName.endsWith('.db'))) continue;
+        if (!fileName.startsWith('caught-you-slacking-backup-') || !/\.(sqlite|db|bak)$/.test(fileName)) continue;
         const modifiedAt = statSync(join(backupsDir, fileName)).mtimeMs;
         latestAutomaticBackupMs = Math.max(latestAutomaticBackupMs, modifiedAt);
       }
@@ -563,6 +616,13 @@ export class Storage {
       const p = join(dir, f);
       try {
         const st = statSync(p);
+        if (this.account && f.endsWith('.bak')) {
+          // Only decrypt on an explicit verify or restore action, never on each settings render.
+          items.push({ id: f, fileName: f, filePath: p, sizeBytes: st.size,
+            formattedSize: `${(st.size / 1024).toFixed(1)} KB`, createdAt: new Date(st.mtimeMs).toISOString(),
+            schemaVersion: 0, isVerified: false, hasChecksumManifest: existsSync(p + '.sha256') });
+          continue;
+        }
         let schemaVer = 0;
         let isVerified = false;
         let hasChecksumManifest = false;
@@ -596,7 +656,7 @@ export class Storage {
     return items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
-  verifyBackup(filePath: string) {
+  verifyBackup(filePath: string): import('../../shared/types.js').BackupVerificationResult {
     if (!existsSync(filePath)) {
       return {
         valid: false,
@@ -630,7 +690,20 @@ export class Storage {
         }
         checksumVerified = true;
       }
+      if (this.account && filePath.endsWith('.bak')) {
+        try {
+          const result = withUnlockedBackup(this.account, filePath, path => this.verifyBackup(path));
+          return { ...result, sizeBytes: st.size, checksumVerified };
+        } catch {
+          return { valid: false, integrity: 'protected_backup', tablesCount: 0, schemaVersion: 0, sizeBytes: st.size,
+            error: 'Cannot unlock this backup. Use the original account and Windows profile, or choose another backup.' };
+        }
+      }
       candidate = new Database(filePath, { readonly: true, fileMustExist: true });
+      if (databaseOwner(candidate) !== (this.account?.replica ?? null)) {
+        return { valid: false, integrity: 'wrong_profile', tablesCount: 0, schemaVersion: 0, sizeBytes: st.size,
+          error: 'This backup belongs to another profile. Open the profile that created it to restore your data.' };
+      }
       const integrity = candidate.pragma('integrity_check', { simple: true });
       if (integrity !== 'ok') {
         return {
@@ -706,10 +779,16 @@ export class Storage {
     if (!check.valid) {
       throw new Error(check.error || 'Cannot stage invalid or corrupted backup.');
     }
+    if (this.account && sourceFilePath.endsWith('.bak')) {
+      return withUnlockedBackup(this.account, sourceFilePath, path => this.stageSqlite(path, sourceFilePath));
+    }
+    return this.stageSqlite(sourceFilePath, sourceFilePath);
+  }
 
+  private stageSqlite(candidateSource: string, sourceFilePath: string) {
     let targetDir = '';
     try {
-      targetDir = app.getPath('userData');
+      targetDir = this.account?.directory ?? app.getPath('userData');
     } catch {
       targetDir = process.cwd();
     }
@@ -718,8 +797,8 @@ export class Storage {
     const candidatePath = join(targetDir, `restore-candidate-${randomUUID()}.sqlite`);
     let stagedStorage: Storage | null = null;
     try {
-      copyFileSync(sourceFilePath, candidatePath);
-      stagedStorage = new Storage(candidatePath);
+      copyFileSync(candidateSource, candidatePath);
+      stagedStorage = new Storage(candidatePath, this.account);
       stagedStorage.close();
       stagedStorage = null;
 
@@ -772,7 +851,7 @@ export class Storage {
   confirmRestore(reviewPath: string) {
     let targetDir = '';
     try {
-      targetDir = app.getPath('userData');
+      targetDir = this.account?.directory ?? app.getPath('userData');
     } catch {
       targetDir = process.cwd();
     }
@@ -805,7 +884,7 @@ export class Storage {
   cancelStagedRestore(): boolean {
     let targetDir = '';
     try {
-      targetDir = app.getPath('userData');
+      targetDir = this.account?.directory ?? app.getPath('userData');
     } catch {
       targetDir = process.cwd();
     }

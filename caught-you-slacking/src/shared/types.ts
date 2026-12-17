@@ -1,3 +1,4 @@
+import type { WorkAPI } from './work.js';
 export type AppCategory = 'productive' | 'distracting' | 'unclassified';
 export type SessionStatus = 'running' | 'paused' | 'completed' | 'cancelled';
 export type WorkspaceScoutMode = 'quiet' | 'encouraging' | 'playful';
@@ -180,7 +181,7 @@ export interface RecoveryEvent {
 export interface RoutineStep { id: string; kind: RoutineStepKind; title: string; durationMinutes: number | null; workspacePresetId?: string | null; }
 export interface RoutineRecord { id: string; name: string; description: string; steps: RoutineStep[]; isBuiltIn: boolean; createdAt: string; updatedAt: string; }
 export interface RoutineRun { id: string; routineId: string; routineName: string; steps: RoutineStep[]; currentStepIndex: number; status: RoutineRunStatus; startedAt: string; completedAt: string | null; }
-export interface WorkspaceRunHistoryItem { id: string; presetId: string | null; presetName: string; taskTitle: string; focusMinutes: number; status: 'preparing' | 'running' | 'completed' | 'cancelled' | 'failed'; launchResults: WorkspaceLaunchResult[]; configSnapshot: WorkspaceConfig | null; startedAt: string; completedAt: string | null; focusSessionId: string | null; }
+export interface WorkspaceRunHistoryItem { actualSeconds?: number; focusStatus?: SessionStatus; id: string; presetId: string | null; presetName: string; taskTitle: string; focusMinutes: number; status: 'preparing' | 'running' | 'completed' | 'cancelled' | 'failed'; launchResults: WorkspaceLaunchResult[]; configSnapshot: WorkspaceConfig | null; startedAt: string; completedAt: string | null; focusSessionId: string | null; }
 export interface CreateRoutineInput { name: string; description?: string; steps: RoutineStep[]; }
 
 export interface BreakSession {
@@ -343,6 +344,7 @@ export interface WorkspaceBrowserShortcut {
 export type TerminalProfileKind = 'default' | 'pwsh' | 'cmd' | 'wt' | 'gitbash' | 'custom';
 
 export interface WorkspaceConfig {
+  resourcePath?: string;
   id?: string;
   name: string;
   kind?: 'coding' | 'study' | 'writing' | 'design' | 'deep-work' | 'freelance' | 'custom';
@@ -370,9 +372,9 @@ export interface WorkspaceConfig {
   websiteRuleIds?: string[];
 }
 export interface WorkspacePreset extends WorkspaceConfig { id: string; updatedAt: string; isArchived?: boolean; appRules?: AppRule[]; }
-export interface WorkspacePreviewItem { id: 'ide' | 'project' | 'terminal' | 'docs' | 'workingDirectory'; label: string; detail: string; required: boolean; status: WorkspaceLaunchStatus; message?: string; }
+export interface WorkspacePreviewItem { id: string; label: string; detail: string; required: boolean; status: WorkspaceLaunchStatus; message?: string; }
 export interface WorkspacePreview { ready: boolean; hasActiveSession: boolean; hasActiveBreak: boolean; trackingEnabled: boolean; focusMinutes: number; intention: string; scoutMode: WorkspaceScoutMode; items: WorkspacePreviewItem[]; blockingIssues: string[]; }
-export interface WorkspaceLaunchResult { id: 'ide' | 'project' | 'terminal' | 'docs' | 'workingDirectory'; label: string; status: 'launched' | 'failed' | 'skipped'; message: string; }
+export interface WorkspaceLaunchResult { id: string; label: string; status: 'launched' | 'failed' | 'skipped'; message: string; }
 export interface WorkspaceStartResult { started: boolean; runId: string; focusSession: FocusSession | null; launchResults: WorkspaceLaunchResult[]; message: string; }
 
 export type WorkspaceHealthCheckMethod = 'process_spawn' | 'file_exists' | 'http_ping' | 'none';
@@ -1449,6 +1451,7 @@ export interface DataImportPreviewItem {
 }
 
 export interface DataImportPreviewResult {
+  token?: string;
   valid: boolean;
   formatVersion: string;
   exportedAt: string;
@@ -1935,7 +1938,15 @@ export interface ScoutPlacementStatus {
   warning?: string;
 }
 
-export interface CysApi {
+export interface CysApi extends WorkAPI {
+  account(request: import('./account.js').AccountRequest): Promise<import('./account.js').AccountStatus>;
+  cloud(command: import('./cloud.js').CloudCommand): Promise<import('./cloud.js').CloudStatus>;
+  remember(text: string): Promise<void>;
+  scout(input: string): Promise<import('./scout.js').ScoutReply>;
+  scoutPanel(expanded: boolean): Promise<void>;
+  scoutPreferences(): Promise<Record<string, unknown>>;
+  voice(request: import('./scout.js').VoiceRequest): Promise<string>;
+  onWorkRequest(callback: (request: import('./work.js').WorkRequest) => void): () => void;
   p1GetState(): Promise<P1State>;
   p1SavePreference(key: string, value: unknown): Promise<P1State>;
   p1AddJournal(input: P1JournalInput): Promise<P1JournalEntry>;
@@ -2084,7 +2095,6 @@ export interface CysApi {
   pickWorkspaceExecutable(): Promise<string | null>;
   pickWorkspaceFolder(): Promise<string | null>;
   previewWorkspace(input: WorkspaceConfig): Promise<WorkspacePreview>;
-  startWorkspace(input: WorkspaceConfig): Promise<WorkspaceStartResult>;
   exportWorkspacePreset(id: string, options?: { shareable?: boolean }): Promise<WorkspaceExportPackage>;
   importWorkspacePreset(pkg: unknown): Promise<WorkspacePreset & { pathsForReview?: string[]; secretsStrippedCount?: number }>;
   createWorkspaceProfile?(baseWorkspaceId: string, name: string, overrides?: Partial<WorkspaceConfig>): Promise<WorkspacePreset>;
@@ -2144,6 +2154,7 @@ export interface CysApi {
   getReport(date?: string, timezone?: string): Promise<DailyReport>;
   getSettings(): Promise<UserSettings>;
   updateSettings(patch: Partial<UserSettings>): Promise<UserSettings>;
+  completeSetup(draft: OnboardingDraft | null): Promise<{ settings: UserSettings; taskId?: string }>;
   deleteHistory(options?: DeleteHistoryOptions): Promise<{ deletedCategories: string[]; rowCounts: Record<string, number> }>;
   exportData(): Promise<string | null>;
   routinesList(): Promise<RoutineRecord[]>;

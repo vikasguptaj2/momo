@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync, existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -36,10 +36,12 @@ describe('P2.24 Advanced Analytics and Data Portability', () => {
   beforeEach(() => {
     tempDir = mkdtempSync(join(tmpdir(), 'cys-p2-analytics-test-'));
     storage = new Storage(':memory:');
+    vi.spyOn(storage, 'getBackupsDir').mockReturnValue(tempDir);
     p2 = new P2Service(storage.raw, vault, storage);
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     storage?.close();
     storage = undefined;
     try {
@@ -294,8 +296,9 @@ describe('P2.24 Advanced Analytics and Data Portability', () => {
     });
 
     it('generates multi-dataset and sectioned CSV reports formatted with UTF-8 BOM', () => {
-      storage!.raw.prepare("INSERT INTO tasks(id, title, status, priority, estimated_minutes, created_at) VALUES('t1', 'Design Task', 'completed', 'medium', 60, '2026-11-20T09:00:00Z')").run();
-      storage!.raw.prepare("INSERT INTO focus_sessions(id, task_id, task_title, started_at, planned_minutes, accumulated_seconds, status) VALUES('f1', 't1', 'Design Task', '2026-11-20T09:00:00Z', 60, 3600, 'completed')").run();
+      const yesterday = new Date(Date.now() - 86400000).toISOString();
+      storage!.raw.prepare("INSERT INTO tasks(id, title, status, priority, estimated_minutes, created_at) VALUES('t1', 'Design Task', 'completed', 'medium', 60, ?)").run(yesterday);
+      storage!.raw.prepare("INSERT INTO focus_sessions(id, task_id, task_title, started_at, planned_minutes, accumulated_seconds, status) VALUES('f1', 't1', 'Design Task', ?, 60, 3600, 'completed')").run(yesterday);
 
       // Combined CSV
       const csvAll = p2.csvReport(7);
@@ -388,7 +391,37 @@ describe('P2.24 Advanced Analytics and Data Portability', () => {
       expect(preview.warnings[0]).toContain('not valid JSON');
     });
 
-    it('executes atomic import with merge mode and rolls back safely on error', () => {
+    it('rejects account, authorization and automatic launch changes from data imports', async () => {
+      const raw = JSON.stringify({ formatVersion: '2.0.0', tables: {
+        p2_automations: [{ id: 'untrusted' }], account_binding: [{ id: 1, replica: 'other' }],
+        scout_preferences: [{ key: 'voiceEnabled', value: 'true' }], focus_sessions: [{ id: 'untrusted', status: 'running' }]
+      } });
+      expect(p2.previewDataImport(raw).totalRecords).toBe(0);
+      await expect(p2.executeDataImport(raw, 'replace')).rejects.toThrow('No supported work records');
+    });
+
+    it('leaves work unchanged when the backup fails verification', async () => {
+      const raw = JSON.stringify({ formatVersion: '2.0.0', tables: {
+        tasks: [{ id: 'new', title: 'Imported', created_at: '2026-11-20T08:00:00Z' }]
+      } });
+      vi.spyOn(storage!, 'verifyBackup').mockReturnValue({ ...storage!.verifyBackup('missing.sqlite'), valid: false });
+      await expect(p2.executeDataImport(raw, 'merge')).rejects.toThrow(/backup/i);
+      expect(storage!.raw.prepare("SELECT id FROM tasks WHERE id='new'").get()).toBeUndefined();
+    });
+
+    it('matches daily priorities by date and task without replacing a different task', async () => {
+      const date = '2026-12-17';
+      const created_at = date + 'T08:00:00Z';
+      storage!.raw.prepare("INSERT INTO daily_plan_items VALUES (?, 'first', 'primary', 0, ?)").run(date, created_at);
+      const incoming = JSON.stringify({ formatVersion: '2.0.0', tables: {
+        daily_plan_items: [{ date, task_id: 'second', kind: 'mission', sort_order: 1, created_at }]
+      } });
+      expect(p2.previewDataImport(incoming)).toMatchObject({ totalNew: 1, totalUpdates: 0 });
+      expect(await p2.executeDataImport(incoming)).toMatchObject({ recordsInserted: 1, recordsUpdated: 0 });
+      expect(storage!.raw.prepare('SELECT task_id FROM daily_plan_items WHERE date=?').all(date)).toHaveLength(2);
+    });
+
+    it('executes atomic import with merge mode and rolls back safely on error', async () => {
       storage!.raw.prepare("INSERT INTO tasks(id, title, status, priority, created_at) VALUES('existing-1', 'Old Task', 'todo', 'low', '2026-11-20T08:00:00Z')").run();
 
       const incoming: DataExportPackage = {
@@ -405,7 +438,7 @@ describe('P2.24 Advanced Analytics and Data Portability', () => {
         }
       };
 
-      const execResult = p2.executeDataImport(JSON.stringify(incoming), 'merge');
+      const execResult = await p2.executeDataImport(JSON.stringify(incoming), 'merge');
       expect(execResult.success).toBe(true);
       expect(execResult.recordsUpdated).toBe(1);
       expect(execResult.recordsInserted).toBe(1);

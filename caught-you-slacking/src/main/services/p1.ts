@@ -414,10 +414,14 @@ export class P1Service {
     this.focusProvider = provider;
   }
 
-  getState(): P1State {
-    const prefs = Object.fromEntries(
+  getPreferences(): Record<string, unknown> {
+    return Object.fromEntries(
       this.row<{ key: string; value: string }>('SELECT key,value FROM scout_preferences').map(x => [x.key, JSON.parse(x.value)])
     );
+  }
+
+  getState(): P1State {
+    const prefs = this.getPreferences();
     const milestones = this.getMilestones();
     const progressionEnabled = Boolean(prefs.progressionEnabled ?? true);
     const relationship = this.getRelationshipStatus(milestones.length, progressionEnabled);
@@ -663,6 +667,7 @@ export class P1Service {
     const allowed = [
       'personality',
       'interactionFrequency',
+      'voiceName', 'voiceRate', 'microphone',
       'progressionEnabled',
       'voiceEnabled',
       'reducedMotion',
@@ -700,6 +705,12 @@ export class P1Service {
     }
     if (key === 'textScale' && (typeof value !== 'number' || !Number.isInteger(value) || value < 80 || value > 140)) {
       throw new Error('Text scale must be between 80 and 140.');
+    }
+    if ((key === 'voiceName' || key === 'microphone') && (typeof value !== 'string' || value.length > 200 || /[\r\n]/.test(value))) {
+      throw new Error('Invalid voice device.');
+    }
+    if (key === 'voiceRate' && (typeof value !== 'number' || !Number.isInteger(value) || value < -5 || value > 5)) {
+      throw new Error('Choose a speech rate between -5 and 5.');
     }
     const booleanKeys = [
       'progressionEnabled',

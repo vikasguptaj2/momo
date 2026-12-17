@@ -1,694 +1,456 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  ArrowLeft, ArrowRight, CheckCircle2, CircleAlert, Clock3, Code2,
-  Copy, Folder, FolderOpen, Globe, Loader2,
-  Play, RotateCcw, ShieldCheck, Sparkles, Terminal, Trash2, XCircle,
-  Archive, ArchiveRestore, Download, Upload, BarChart3, RefreshCw
+  Archive, ArrowLeft, ArrowRight, Check, CircleAlert, Clock3, Copy, Download, FileText,
+  Folder, FolderOpen, Globe2, Monitor, Pause, Play, RotateCcw, Save, Terminal, Trash2, Upload, X
 } from 'lucide-react';
 import type {
-  FocusSession, WorkspaceConfig, WorkspaceLaunchResult, WorkspacePreview,
-  WorkspaceStartResult, WorkspacePreset, AppRule, AppCategory,
-  WorkspaceRunHistoryItem, WorkspaceAnalyticsSummary, WorkspaceStateSnapshot
+  AppCategory, AppRule, BreakSession, FocusSession, ProjectRecord, TaskRecord, WorkspaceAnalyticsSummary,
+  WorkspaceConfig, WorkspacePreset, WorkspaceRunHistoryItem, WorkspaceStartResult, WorkspaceStateSnapshot
 } from '../shared/types.js';
+import type { WorkContext, WorkPreview, WorkRequest } from '../shared/work.js';
+import { Scout } from './Scout.js';
+import './workspaces.css';
 
 type Props = {
   trackingEnabled: boolean;
   activeSession: FocusSession | null;
+  activeBreak?: BreakSession | null;
   onFocusRoom: () => void;
+  request?: WorkRequest;
 };
+type Config = WorkspaceConfig & { isArchived?: boolean };
+const home = 'coding-workspace-default';
+const templates = ['coding', 'study', 'writing', 'design', 'deep-work', 'freelance', 'custom'] as const;
+const filename = (path: string) => path.split(/[\\/]/).filter(Boolean).at(-1) || path;
+const elapsed = (seconds: number) => seconds < 60 ? seconds + ' sec' : Math.floor(seconds / 60) + ' min';
+const available = (task: TaskRecord) => !task.isArchived && !task.completedAt && !['cancelled','completed'].includes(task.status || '');
 
-type Stage = 'setup' | 'preview' | 'result';
-
-const FALLBACK_CONFIG: WorkspaceConfig = {
-  name: 'Coding Workspace',
-  intentionTemplate: 'Make meaningful progress on my coding project',
-  focusMinutes: 50,
-  breakMinutes: 10,
-  longBreakMinutes: 20,
-  longBreakEvery: 3,
-  idePath: '',
-  projectPath: '',
-  terminalPath: '',
-  docsUrl: '',
-  launchArgs: '',
-  workingDirectory: '',
-  scoutMode: 'quiet'
-};
-
-function fileName(path: string) {
-  return path.split(/[\\/]/).filter(Boolean).at(-1) || path;
-}
-
-export default function WorkspacePage({ trackingEnabled, activeSession, onFocusRoom }: Props) {
-  const [config, setConfig] = useState<WorkspaceConfig & { isArchived?: boolean }>(FALLBACK_CONFIG);
+export function WorkspacePage({ trackingEnabled, activeSession, activeBreak, onFocusRoom, request }: Props) {
+  const [config, setConfig] = useState<Config>();
   const [presets, setPresets] = useState<WorkspacePreset[]>([]);
-  const [showArchived, setShowArchived] = useState(false);
-  const [workspaceRules, setWorkspaceRules] = useState<AppRule[]>([]);
+  const [projects, setProjects] = useState<ProjectRecord[]>([]);
+  const [tasks, setTasks] = useState<TaskRecord[]>([]);
+  const [missions, setMissions] = useState<string[]>([]);
+  const [taskId, setTaskId] = useState('');
+  const [context, setContext] = useState<WorkContext | null>(null);
+  const [rules, setRules] = useState<AppRule[]>([]);
+  const [history, setHistory] = useState<WorkspaceRunHistoryItem[]>([]);
+  const [analytics, setAnalytics] = useState<WorkspaceAnalyticsSummary>();
+  const [restore, setRestore] = useState<WorkspaceStateSnapshot>();
+  const [selectedApps, setSelectedApps] = useState<string[]>([]);
+  const [preview, setPreview] = useState<WorkPreview>();
+  const [result, setResult] = useState<WorkspaceStartResult>();
+  const [note, setNote] = useState('');
   const [ruleName, setRuleName] = useState('');
-  const [ruleCategory, setRuleCategory] = useState<AppCategory>('productive');
-  const [stage, setStage] = useState<Stage>('setup');
-  const [preview, setPreview] = useState<WorkspacePreview | null>(null);
-  const [result, setResult] = useState<WorkspaceStartResult | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
-  const [launching, setLaunching] = useState(false);
-  const [localError, setLocalError] = useState('');
-  const [runHistory, setRunHistory] = useState<WorkspaceRunHistoryItem[]>([]);
-  const [showAnalytics, setShowAnalytics] = useState(false);
-  const [analyticsData, setAnalyticsData] = useState<WorkspaceAnalyticsSummary | null>(null);
-  const [restoreSnapshot, setRestoreSnapshot] = useState<WorkspaceStateSnapshot | null>(null);
-  const [selectedRestoreApps, setSelectedRestoreApps] = useState<string[]>([]);
-  const [restoreMessage, setRestoreMessage] = useState('');
-  const [restoring, setRestoring] = useState(false);
+  const [category, setCategory] = useState<AppCategory>('productive');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [message, setMessage] = useState('');
+  const picker = useRef<HTMLInputElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const actionLock = useRef(false);
+  const workRunId = activeSession?.workspaceRunId;
+  const continuing = Boolean(context && context.presetId === config?.id);
+  const pausedHere = Boolean(continuing && activeSession?.status === 'paused' && context?.runId === workRunId);
+
+  const act = async (fn: () => Promise<void>) => {
+    if (actionLock.current) return;
+    actionLock.current = true;
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try { await fn(); }
+    catch (e) { setError(e instanceof Error ? e.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '') : 'Could not complete that action.'); }
+    finally { actionLock.current = false; setBusy(false); }
+  };
+
+  const load = async (selection: WorkRequest, live = () => true) => {
+    const [list, projectList, allTasks, plan, runs, last] = await Promise.all([
+      window.cys.listWorkspacePresets(true), window.cys.listProjects(), window.cys.tasksList({ limit: 500, sortBy: 'updated' }),
+      window.cys.getDailyPlan(), window.cys.listWorkspaceRuns(12), window.cys.latestWork(selection.runId)
+    ]);
+    const prior = selection.runId ? last : null;
+    const linkedId = selection.taskId || prior?.taskId;
+    const linkedTask = allTasks.find(t => t.id === linkedId && available(t));
+    const presetId = selection.presetId || prior?.presetId || (linkedTask?.projectId
+      ? list.find(p => !p.isArchived && p.projectId === linkedTask.projectId)?.id : undefined) || home;
+    if (!list.some(p => p.id === presetId)) throw new Error('This workspace is no longer available.');
+    const [setup, appRules] = await Promise.all([window.cys.getWorkspaceConfig(presetId), window.cys.getWorkspaceAppRules(presetId)]);
+    if (!live()) return;
+    setPresets(list);
+    setProjects(projectList.filter(p => !['archived', 'completed'].includes(p.status)));
+    setTasks(allTasks.filter(available));
+    setMissions(plan.items.map(i => i.taskId));
+    setHistory(runs);
+    setContext(prior || (last?.runId === workRunId ? last : null));
+    setTaskId(linkedTask?.id || '');
+    setConfig(linkedTask ? { ...setup, projectId: linkedTask.projectId ?? null } : setup);
+    setRules(appRules);
+    setPreview(undefined);
+    setResult(undefined);
+    setRestore(undefined);
+    setAnalytics(undefined);
+    setRuleName('');
+    if (linkedId && !linkedTask) {
+      setContext(null);
+      setError('This task is no longer in the open task list. Choose another task or enter an intention.');
+    }
+    if (selection.runId && !prior) setError('This session is no longer available. Choose a workspace to begin.');
+  };
 
   useEffect(() => {
     let alive = true;
-    void Promise.all([
-      window.cys.getWorkspaceConfig(),
-      window.cys.listWorkspacePresets(showArchived),
-      window.cys.listWorkspaceRuns(12)
-    ]).then(([value, list, runs]) => {
-      if (alive) {
-        setConfig(value);
-        setPresets(list);
-        setRunHistory(runs);
-        void window.cys.getWorkspaceAppRules(value.id ?? 'coding-workspace-default').then(setWorkspaceRules);
-      }
-    }).catch(error => {
-      if (alive) setLocalError(error instanceof Error ? error.message : 'Could not load the workspace.');
-    }).finally(() => { if (alive) setLoading(false); });
+    void load(request ?? (workRunId ? { runId: workRunId } : {}), () => alive)
+      .catch(e => { if (alive) setError(e.message); });
     return () => { alive = false; };
-  }, [showArchived]);
+  }, [request?.presetId, request?.runId, request?.taskId]);
 
-  const selectPreset = async (id: string) => {
-    setLocalError('');
+  useEffect(() => {
+    if (!config) return;
+    let alive = true;
+    void Promise.all([window.cys.listWorkspaceRuns(12), window.cys.latestWork(workRunId || context?.runId)])
+      .then(([runs, last]) => {
+        if (!alive) return;
+        setHistory(runs);
+        if (last && (last.runId === workRunId || last.runId === context?.runId)) setContext(last);
+      }).catch(e => { if (alive) setError(e.message); });
+    return () => { alive = false; };
+  }, [activeSession?.id, activeSession?.status, workRunId]);
+
+  useEffect(() => {
+    if (preview || result) heading.current?.focus();
+  }, [preview, result]);
+
+  const problem = error && <div role="alert" className="ws-alert"><CircleAlert size={17}/>{error}<button aria-label="Dismiss" onClick={() => setError('')}><X size={16}/></button></div>;
+  if (!config) return <div className="page-content workbench">{problem || 'Loading workspaces…'}
+    {error && <button className="button button-light" onClick={() => void act(() => load({}))}>Open library</button>}</div>;
+  const id = config.id || home;
+  const selected = tasks.find(t => t.id === taskId);
+  const visibleTasks = tasks.filter(t => !config.projectId || t.projectId === config.projectId);
+  const unavailableProject = config.projectId && !projects.some(p => p.id === config.projectId);
+  const canSave = !config.isArchived && config.name.trim() && config.intentionTemplate.trim()
+    && config.focusMinutes >= 5 && config.focusMinutes <= 240 && config.breakMinutes >= 1 && config.breakMinutes <= 60;
+  const canReview = canSave && !unavailableProject && !activeBreak && (!activeSession || pausedHere);
+  const edit = (patch: Partial<Config>) => {
+    setConfig({ ...config, ...patch });
+    setMessage('');
+    if (!pausedHere && ('projectId' in patch || 'intentionTemplate' in patch)) setContext(null);
+  };
+  const save = async () => {
+    const saved = await window.cys.saveWorkspaceConfig(config);
+    setConfig(saved);
+    setPresets(await window.cys.listWorkspacePresets(true));
+  };
+  const review = () => act(async () => {
+    await save();
+    const checked = await window.cys.prepareWork({
+      presetId: id, taskId: taskId || undefined, runId: continuing ? context?.runId : undefined
+    });
+    setPreview(checked);
+    setResult(undefined);
+  });
+  const confirm = () => act(async () => {
+    if (!preview?.token) return;
     try {
-      const [value, rules] = await Promise.all([
-        window.cys.getWorkspaceConfig(id),
-        window.cys.getWorkspaceAppRules(id)
-      ]);
-      setConfig(value);
-      setWorkspaceRules(rules);
-      setStage('setup');
-      setPreview(null);
-      setResult(null);
-    } catch (error) {
-      setLocalError(error instanceof Error ? error.message : 'Could not load this workspace.');
-    }
+      const response = await window.cys.confirmWork(preview.token);
+      setResult(response);
+      if (response.started) setContext(await window.cys.latestWork(response.runId));
+      setHistory(await window.cys.listWorkspaceRuns(12));
+    } finally { setPreview(undefined); }
+  });
+  const exportFile = (shareable: boolean) => act(async () => {
+    if (!shareable && !window.confirm('This local copy can contain paths, arguments, environment values and private links. Keep it private. Export now?')) return;
+    const pkg = await window.cys.exportWorkspacePreset(id, { shareable });
+    const url = URL.createObjectURL(new Blob([JSON.stringify(pkg, null, 2)], { type: 'application/json' }));
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = config.name.toLowerCase().replace(/[^a-z0-9]+/g, '-') + (shareable ? '-template.json' : '-workspace.json');
+    anchor.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+  const inspectApps = (runId: string) => act(async () => {
+    const snapshot = await window.cys.captureWorkspaceRunState(runId);
+    setSelectedApps(snapshot.apps.map(app => app.appId || app.label));
+    setRestore(snapshot);
+  });
+  const pathPicker = (field: 'idePath' | 'terminalPath' | 'projectPath' | 'workingDirectory' | 'resourcePath', label: string, Icon: typeof Monitor) => {
+    const path = config[field] || '';
+    return <div className="ws-item" key={field}>
+      <Icon size={18}/><div className="ws-grow"><strong>{label}</strong>{path && <small title={path}>{filename(path)}</small>}</div>
+      <button className="button button-light" aria-label={'Choose ' + label} onClick={() => void act(async () => {
+        const chosen = await (field === 'resourcePath' ? window.cys.pickWorkspaceFile()
+          : field === 'idePath' || field === 'terminalPath' ? window.cys.pickWorkspaceExecutable() : window.cys.pickWorkspaceFolder());
+        if (chosen) edit({ [field]: chosen });
+      })}>{path ? 'Change' : 'Choose'}</button>
+      {path && <button aria-label={'Remove ' + label} onClick={() => edit({ [field]: '' })}><X size={16}/></button>}
+    </div>;
   };
 
-  const createPreset = async (kind: NonNullable<WorkspaceConfig['kind']>) => {
-    setLocalError('');
-    try {
-      const created = await window.cys.createWorkspacePreset(kind);
-      const [list, rules] = await Promise.all([
-        window.cys.listWorkspacePresets(showArchived),
-        window.cys.getWorkspaceAppRules(created.id)
-      ]);
-      setPresets(list);
-      setConfig(created);
-      setWorkspaceRules(rules);
-      setStage('setup');
-      setPreview(null);
-      setResult(null);
-    } catch (error) {
-      setLocalError(error instanceof Error ? error.message : 'Could not create the workspace.');
-    }
-  };
-
-  const duplicatePreset = async () => {
-    if (!config.id) return;
-    setLocalError('');
-    try {
-      const duplicated = await window.cys.duplicateWorkspacePreset(config.id);
-      const [list, rules] = await Promise.all([
-        window.cys.listWorkspacePresets(showArchived),
-        window.cys.getWorkspaceAppRules(duplicated.id)
-      ]);
-      setPresets(list);
-      setConfig(duplicated);
-      setWorkspaceRules(rules);
-      setStage('setup');
-      setPreview(null);
-      setResult(null);
-    } catch (error) {
-      setLocalError(error instanceof Error ? error.message : 'Could not duplicate this workspace.');
-    }
-  };
-
-  const resetPreset = async () => {
-    if (!config.id) return;
-    if (!window.confirm(`Reset "${config.name}" to its original template defaults? Your configured file and folder paths will be preserved.`)) return;
-    setLocalError('');
-    try {
-      const reset = await window.cys.resetWorkspacePreset(config.id);
-      const list = await window.cys.listWorkspacePresets(showArchived);
-      setPresets(list);
-      setConfig(reset);
-      setPreview(null);
-    } catch (error) {
-      setLocalError(error instanceof Error ? error.message : 'Could not reset this workspace.');
-    }
-  };
-
-  const toggleArchive = async () => {
-    if (!config.id || config.id === 'coding-workspace-default') return;
-    setLocalError('');
-    try {
-      if (config.isArchived) {
-        const restored = await window.cys.restoreWorkspacePreset(config.id);
-        const list = await window.cys.listWorkspacePresets(showArchived);
-        setPresets(list);
-        setConfig(restored);
-      } else {
-        const archived = await window.cys.archiveWorkspacePreset(config.id);
-        const list = await window.cys.listWorkspacePresets(showArchived);
-        setPresets(list);
-        setConfig(archived);
-      }
-    } catch (error) {
-      setLocalError(error instanceof Error ? error.message : 'Could not update archive status.');
-    }
-  };
-
-  const exportPreset = async () => {
-    if (!config.id) return;
-    try {
-      const pkg = await window.cys.exportWorkspacePreset(config.id);
-      const json = JSON.stringify(pkg, null, 2);
-      const blob = new Blob([json], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${config.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-workspace.json`;
-      a.click();
-      URL.revokeObjectURL(url);
-    } catch (e) {
-      setLocalError(e instanceof Error ? e.message : 'Could not export workspace preset.');
-    }
-  };
-
-  const importPreset = async () => {
-    const raw = window.prompt('Paste exported workspace JSON to import:');
-    if (!raw?.trim()) return;
-    try {
-      const parsed = JSON.parse(raw);
-      const imported = await window.cys.importWorkspacePreset(parsed);
-      const list = await window.cys.listWorkspacePresets(showArchived);
-      setPresets(list);
-      setConfig(imported);
-      setWorkspaceRules(await window.cys.getWorkspaceAppRules(imported.id));
-      alert(`Imported workspace "${imported.name}" successfully!`);
-    } catch (e) {
-      setLocalError(e instanceof Error ? e.message : 'Failed to import workspace preset.');
-    }
-  };
-
-  const openAnalytics = async () => {
-    try {
-      const data = await window.cys.getWorkspaceAnalytics(30);
-      setAnalyticsData(data);
-      setShowAnalytics(true);
-    } catch (e) {
-      setLocalError(e instanceof Error ? e.message : 'Could not load workspace analytics.');
-    }
-  };
-
-  const prepareRestore = async (runId: string) => {
-    setLocalError('');
-    setRestoreMessage('');
-    try {
-      const snapshot = await window.cys.captureWorkspaceRunState(runId);
-      setRestoreSnapshot(snapshot);
-      setSelectedRestoreApps(snapshot.apps.map(a => a.appId || a.label));
-    } catch (e) {
-      setLocalError(e instanceof Error ? e.message : 'Could not inspect run state snapshot.');
-    }
-  };
-
-  const executeRestore = async () => {
-    if (!restoreSnapshot) return;
-    setRestoring(true);
-    setRestoreMessage('');
-    try {
-      const res = await window.cys.restoreWorkspaceRunState({
-        snapshot: restoreSnapshot,
-        selectedAppIds: selectedRestoreApps,
-        confirmRestore: true
-      });
-      setRestoreMessage(res.message);
-      if (res.restored) {
-        setTimeout(() => setRestoreSnapshot(null), 2500);
-      }
-    } catch (e) {
-      setRestoreMessage(e instanceof Error ? e.message : 'Restoration failed.');
-    } finally {
-      setRestoring(false);
-    }
-  };
-
-  const removePreset = async () => {
-    if (!config.id || config.id === 'coding-workspace-default') return;
-    if (!window.confirm(`Permanently delete "${config.name}"? Previous workspace run history will be preserved.`)) return;
-    try {
-      await window.cys.deleteWorkspacePreset(config.id);
-      const list = await window.cys.listWorkspacePresets(showArchived);
-      setPresets(list);
-      const fallback = await window.cys.getWorkspaceConfig();
-      setConfig(fallback);
-      setStage('setup');
-      setPreview(null);
-    } catch (error) {
-      setLocalError(error instanceof Error ? error.message : 'Could not delete this workspace.');
-    }
-  };
-
-  const addWorkspaceRule = async () => {
-    if (!config.id || !ruleName.trim()) return;
-    setLocalError('');
-    try {
-      await window.cys.saveWorkspaceAppRule({ presetId: config.id, appName: ruleName.trim(), category: ruleCategory });
-      const rules = await window.cys.getWorkspaceAppRules(config.id);
-      setWorkspaceRules(rules);
-      setRuleName('');
-    } catch (error) {
-      setLocalError(error instanceof Error ? error.message : 'Could not save workspace rule.');
-    }
-  };
-
-  const setField = <K extends keyof WorkspaceConfig>(key: K, value: WorkspaceConfig[K]) => {
-    setConfig(current => ({ ...current, [key]: value }));
-    setPreview(null);
-  };
-
-  const browseExecutable = async (field: 'idePath' | 'terminalPath') => {
-    setLocalError('');
-    try {
-      const selected = await window.cys.pickWorkspaceExecutable();
-      if (selected) setField(field, selected);
-    } catch (error) {
-      setLocalError(error instanceof Error ? error.message : 'Could not open the application picker.');
-    }
-  };
-
-  const browseProject = async () => {
-    setLocalError('');
-    try {
-      const selected = await window.cys.pickWorkspaceFolder();
-      if (selected) setField('projectPath', selected);
-    } catch (error) {
-      setLocalError(error instanceof Error ? error.message : 'Could not open the folder picker.');
-    }
-  };
-
-  const browseWorkingDirectory = async () => {
-    setLocalError('');
-    try {
-      const selected = await window.cys.pickWorkspaceFolder();
-      if (selected) setField('workingDirectory', selected);
-    } catch (error) {
-      setLocalError(error instanceof Error ? error.message : 'Could not open the working directory picker.');
-    }
-  };
-
-  const openPreview = async () => {
-    setSaving(true);
-    setLocalError('');
-    try {
-      const saved = await window.cys.saveWorkspaceConfig(config);
-      setConfig(saved);
-      const nextPreview = await window.cys.previewWorkspace(saved);
-      setPreview(nextPreview);
-      setStage('preview');
-    } catch (error) {
-      setLocalError(error instanceof Error ? error.message : 'Could not prepare the launch preview.');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const confirmLaunch = async () => {
-    if (!preview?.ready || launching) return;
-    setLaunching(true);
-    setLocalError('');
-    try {
-      const next = await window.cys.startWorkspace(config);
-      setResult(next);
-      setRunHistory(await window.cys.listWorkspaceRuns(12));
-      setStage('result');
-      if (!next.started) setLocalError(next.message);
-    } catch (error) {
-      setLocalError(error instanceof Error ? error.message : 'The workspace could not be started.');
-    } finally {
-      setLaunching(false);
-    }
-  };
-
-  const items = useMemo(() => preview?.items ?? [], [preview]);
-  const isTrackingEnabled = preview?.trackingEnabled ?? trackingEnabled;
-
-  if (loading) {
-    return <div className="page-content"><div className="workspace-loading"><Loader2 size={20} className="spin"/> Loading workspaces…</div></div>;
-  }
-
-  return <div className="page-content workspace-page">
-    {stage === 'setup' && <>
-      <div className="workspace-heading-row">
-        <div>
-          <div className="eyebrow">REUSABLE WORK ROUTINES</div>
-          <h1>Workspaces that get you started.</h1>
-          <p>Prepare a reusable environment once. Scout will help you begin with intention every time.</p>
-        </div>
-        <div className="workspace-heading-art"><img src="./assets/scout-focused.jpg" alt="Scout ready to focus"/></div>
+  return <div className="page-content workbench" aria-busy={busy}>
+    <div className="ws-head">
+      <div className="ws-grow">
+        <h1 ref={heading} tabIndex={-1}>{preview ? 'Review your session' : result ? (result.started ? 'You’re set' : 'Launch stopped') : 'Workspaces'}</h1>
+        <p>{preview ? 'Check what will open before you start.' : result ? result.message : 'Choose what to work on and what to open with it.'}</p>
       </div>
+      {!preview && !result && <select className="ws-picker" aria-label="Choose workspace" value={id} disabled={busy}
+        onChange={e => { const presetId = e.target.value; void act(() => load({ presetId })); }}>
+        {presets.map(p => <option key={p.id} value={p.id}>{p.name}{p.isArchived ? ' (archived)' : ''}</option>)}
+      </select>}
+    </div>
+    {problem}
+    {message && <p role="status" className="ws-feedback">{message}</p>}
 
-      <section className="panel workspace-library-strip">
-        <div>
-          <div className="eyebrow">YOUR WORKSPACE LIBRARY</div>
-          <strong>Choose a reusable setup</strong>
-          <span>{presets.length} presets available {showArchived ? '(including archived)' : ''}</span>
+    {preview && <section className="ws-sheet">
+      <div className="ws-head"><Scout size={92} mood={preview.ready ? 'focused' : 'concerned'}/>
+        <div className="ws-grow"><h2>{preview.intention}</h2><p>{[config.name, preview.projectName, preview.focusMinutes + ' min', 'Tracking ' + (preview.trackingEnabled ? 'on' : 'off')].filter(Boolean).join(' · ')}</p>
+          {preview.nextStep && <p>Next step — {preview.nextStep}</p>}
         </div>
-        <select aria-label="Select workspace preset" value={config.id ?? 'coding-workspace-default'} onChange={event => void selectPreset(event.target.value)}>
-          {presets.map(preset => <option key={preset.id} value={preset.id}>{preset.name}{preset.isArchived ? ' [Archived]' : ''}</option>)}
-        </select>
-        <select aria-label="Create a workspace template" value="" onChange={event => { if (event.target.value) void createPreset(event.target.value as NonNullable<WorkspaceConfig['kind']>); }}>
-          <option value="">+ Add template</option>
-          <option value="coding">Coding</option>
-          <option value="study">Study</option>
-          <option value="writing">Writing</option>
-          <option value="design">Design</option>
-          <option value="deep-work">Deep work</option>
-          <option value="freelance">Freelance</option>
-          <option value="custom">Custom</option>
-        </select>
-        <button className="button button-light" title="Duplicate this preset" onClick={() => void duplicatePreset()}><Copy size={14}/> Duplicate</button>
-        <button className="button button-light" title="Export workspace profile" onClick={() => void exportPreset()}><Download size={14}/> Export</button>
-        <button className="button button-light" title="Import workspace profile" onClick={() => void importPreset()}><Upload size={14}/> Import</button>
-        <button className="button button-light" title="Workspace launch analytics" onClick={() => void openAnalytics()}><BarChart3 size={14}/> Analytics</button>
-        <button className="button button-light" title="Reset to template defaults" onClick={() => void resetPreset()}><RotateCcw size={14}/> Reset</button>
-        {config.id !== 'coding-workspace-default' && (
-          <button className="button button-light" title={config.isArchived ? 'Restore preset' : 'Archive preset'} onClick={() => void toggleArchive()}>
-            {config.isArchived ? <ArchiveRestore size={14}/> : <Archive size={14}/>} {config.isArchived ? 'Restore' : 'Archive'}
+      </div>
+      {preview.items.length === 0 && <p>Only your focus timer will start. No other apps or files will open.</p>}
+      {preview.items.map((item, i) => <div key={item.id + i} className="ws-item">
+        {item.status === 'ready' ? <Check size={18}/> : <CircleAlert size={18}/>}
+        <div className="ws-grow"><strong>{item.label}{item.status === 'missing' && !item.required ? ' (will skip)' : ''}</strong>
+          <div className="ws-detail">{item.detail}</div><small>{item.message}</small></div>
+      </div>)}
+      {preview.blockingIssues.map((issue, i) => <p role="alert" key={i}>{issue}</p>)}
+      <div className="ws-actions">
+        {busy ? <button className="button button-light" onClick={() => void window.cys.cancelWorkspaceRun(preview.runId).catch(e => setError(e.message))}>Cancel launch</button>
+          : <button className="button button-light" onClick={() => { setPreview(undefined); setError(''); }}><ArrowLeft size={16}/> Edit</button>}
+        <button className="button button-dark" disabled={!preview.ready || busy} onClick={() => void confirm()}><Play size={16}/>{busy ? 'Opening…' : preview.resuming ? 'Confirm and resume' : 'Confirm and start'}</button>
+      </div>
+    </section>}
+
+    {result && <section className="ws-sheet">
+      {result.launchResults.map((item, i) => <div className="ws-item" key={i}>
+        {item.status === 'launched' ? <Check size={18}/> : <CircleAlert size={18}/>}
+        <div className="ws-grow"><strong>{item.label}</strong><small>{item.message}</small></div>
+      </div>)}
+      {!result.started && <p>Apps already opened will stay open.</p>}
+      <div className="ws-actions">
+        <button className="button button-light" onClick={() => setResult(undefined)}>Back to workspace</button>
+        {result.started && <button className="button button-dark" onClick={onFocusRoom}>View timer <ArrowRight size={16}/></button>}
+      </div>
+    </section>}
+
+    {!preview && !result && <>
+      {activeSession && <section className="ws-active">
+        <div className="ws-head">
+          <Clock3 size={22}/><div className="ws-grow"><strong>{activeSession.taskTitle}</strong>
+            <p>{activeBreak ? 'On a break' : activeSession.status === 'paused' ? 'Paused' : 'Focusing'}{context?.runId === workRunId && context?.nextStep ? ' · ' + context.nextStep : ''}</p>
+          </div>
+          {!activeBreak && activeSession.status === 'paused' && <button className="button button-light" disabled={busy} onClick={() => void act(async () => { await window.cys.resumeFocus(); })}><Play size={15}/> Resume timer</button>}
+          <button className="button button-dark" onClick={onFocusRoom}>View session</button>
+        </div>
+        {workRunId && !activeBreak && <form className="ws-actions" onSubmit={e => {
+          e.preventDefault();
+          void act(async () => {
+            if (note.trim()) {
+              await window.cys.createBreadcrumb({ taskId: activeSession.taskId, sessionId: activeSession.id, text: note });
+              setNote('');
+              setContext(await window.cys.latestWork(workRunId));
+            }
+            if (activeSession.status === 'running') await window.cys.pauseFocus();
+          });
+        }}>
+          <input className="ws-grow" aria-label="Next step when you return" placeholder="What’s your next step when you return?" value={note} maxLength={1000} onChange={e => setNote(e.target.value)}/>
+          <button className="button button-light" type="submit" disabled={busy || (activeSession.status === 'paused' && !note.trim())}>
+            {activeSession.status === 'running' ? <><Pause size={15}/> {note.trim() ? 'Save and pause' : 'Pause'}</> : 'Save next step'}
           </button>
-        )}
-        {config.id !== 'coding-workspace-default' && (
-          <button className="button button-light" title="Delete preset" onClick={() => void removePreset()}><Trash2 size={14}/> Delete</button>
-        )}
-        <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '12px', cursor: 'pointer', marginLeft: 'auto' }}>
-          <input type="checkbox" checked={showArchived} onChange={e => setShowArchived(e.target.checked)}/>
-          <span>Show archived</span>
-        </label>
-      </section>
+        </form>}
+      </section>}
+      {activeBreak && !activeSession && <div className="ws-head"><p>Finish your break before starting.</p><button className="button button-light" onClick={onFocusRoom}>View break</button></div>}
 
-      {presets.length === 0 && (
-        <section className="panel empty-state" style={{ margin: '16px 0', padding: '24px', textAlign: 'center' }}>
-          <div><Code2 size={24} /></div>
-          <strong>No workspace presets in your library</strong>
-          <p style={{ maxWidth: '520px', margin: '6px auto 12px' }}>
-            Workspaces bundle your IDE, terminal, documentation URLs, and app classifications together for quick-launch focus sprints. Create a preset to get started.
-          </p>
-          <div style={{ display: 'flex', gap: '8px', justifyContent: 'center' }}>
-            <button className="button button-dark" onClick={() => void createPreset('coding')}>+ Add Coding Preset</button>
-            <button className="button button-light" onClick={() => void createPreset('study')}>+ Add Study Preset</button>
+      <fieldset className="ws-fields" disabled={busy}>
+        <div className="ws-sheet">
+          <div className="ws-columns">
+            <section>
+              <h2>Your focus</h2>
+              <label>Project
+                <select value={config.projectId || ''} disabled={pausedHere} onChange={e => { edit({ projectId: e.target.value || null }); setTaskId(''); }}>
+                  <option value="">All projects</option>
+                  {unavailableProject && <option value={config.projectId!}>Unavailable — choose another</option>}
+                  {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                </select>
+              </label>
+              <label>Task
+                <select value={taskId} disabled={pausedHere} onChange={e => {
+                  const task = tasks.find(t => t.id === e.target.value);
+                  setTaskId(e.target.value);
+                  setContext(null);
+                  if (task) edit({ projectId: task.projectId ?? null });
+                }}>
+                  <option value="">Use a session intention</option>
+                  {visibleTasks.filter(t => missions.includes(t.id)).map(t => <option key={t.id} value={t.id}>Today · {t.title}</option>)}
+                  {visibleTasks.filter(t => !missions.includes(t.id)).map(t => <option key={t.id} value={t.id}>{t.title}</option>)}
+                </select>
+              </label>
+              {!selected && <label>Session intention<input maxLength={160} disabled={pausedHere} value={config.intentionTemplate} onChange={e => edit({ intentionTemplate: e.target.value })}/></label>}
+              {continuing && context?.nextStep && <p className="ws-feedback">Next step — {context.nextStep}</p>}
+              <div className="ws-pair">
+                <label>Focus (min)<input type="number" min="5" max="240" value={config.focusMinutes} disabled={pausedHere} onChange={e => edit({ focusMinutes: Number(e.target.value) })}/></label>
+                <label>Break (min)<input type="number" min="1" max="60" value={config.breakMinutes} onChange={e => edit({ breakMinutes: Number(e.target.value) })}/></label>
+              </div>
+            </section>
+            <section>
+              <h2>Open with this session</h2>
+              <p>Choose any resources you need, or leave these empty for a timer only.</p>
+              {pathPicker('idePath', 'Application', Monitor)}
+              {pathPicker('projectPath', 'Project folder', Folder)}
+              {pathPicker('resourcePath', 'Document', FileText)}
+              <label><span><Globe2 size={15}/> Reference link</span>
+                <input type="url" maxLength={2048} value={config.docsUrl} onChange={e => edit({ docsUrl: e.target.value })} placeholder="https://"/>
+              </label>
+            </section>
           </div>
-        </section>
-      )}
-
-      {localError && <div className="workspace-inline-error"><CircleAlert size={16}/>{localError}<button onClick={() => setLocalError('')} aria-label="Dismiss error"><XCircle size={15}/></button></div>}
-
-      <section className="workspace-setup-banner">
-        <div className="workspace-setup-icon"><Code2 size={21}/></div>
-        <div className="workspace-setup-copy" style={{ flex: 1 }}>
-          <span className="eyebrow">PRESET SETTINGS {config.isArchived ? '· [ARCHIVED]' : ''}</span>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: '4px 0' }}>
-            <input
-              aria-label="Preset name"
-              value={config.name}
-              onChange={e => setField('name', e.target.value)}
-              maxLength={80}
-              style={{ fontSize: '18px', fontWeight: 600, padding: '4px 8px', borderRadius: '4px', border: '1px solid var(--border-color,#334155)', background: 'transparent', color: 'inherit' }}
-            />
+          <div className="ws-start">
+            <Scout size={76} mood={pausedHere ? 'encouraging' : 'focused'}/>
+            <div className="ws-grow">
+              <strong>{pausedHere ? 'Reopen resources and resume' : config.isArchived ? 'Archived workspace' : config.name}</strong>
+              <small>{trackingEnabled ? 'Activity tracking is on' : 'Activity tracking is off'} · {config.scoutMode === 'quiet' ? 'Quiet' : config.scoutMode === 'encouraging' ? 'Encouraging' : 'Playful'} Scout</small>
+            </div>
+            <button className="button button-light" disabled={!canSave} onClick={() => void act(async () => { await save(); setMessage('Workspace saved.'); })}><Save size={15}/> Save</button>
+            <button className="button button-dark" disabled={!canReview} onClick={() => void review()}>{pausedHere ? 'Review and resume' : 'Review launch'} <ArrowRight size={15}/></button>
           </div>
-          <p>Prepare a reusable {config.kind ?? 'custom'} environment, set your intention and choose how Scout accompanies you.</p>
         </div>
-        <div className="workspace-preset-tag">WINDOWS DESKTOP</div>
-      </section>
 
-      <div className="workspace-config-grid">
-        <section className="panel workspace-config-panel">
-          <div className="panel-heading">
-            <div><div className="eyebrow">01 · YOUR PROJECT</div><h3>Choose your {config.kind === 'study' ? 'study' : config.kind === 'writing' ? 'writing' : config.kind === 'design' ? 'design' : config.kind === 'freelance' ? 'client work' : 'work'} environment</h3></div>
-            <span className="workspace-step-count">2 required</span>
+        <details className="ws-settings">
+          <summary>Workspace settings</summary>
+          <div className="ws-columns">
+            <section>
+              <label>Workspace name<input maxLength={80} value={config.name} onChange={e => edit({ name: e.target.value })}/></label>
+              <label>Scout’s presence
+                <select value={config.scoutMode} onChange={e => edit({ scoutMode: e.target.value as Config['scoutMode'] })}>
+                  <option value="quiet">Quiet</option><option value="encouraging">Encouraging</option><option value="playful">Playful</option>
+                </select>
+              </label>
+              <label>Create a workspace
+                <select value="" onChange={e => {
+                  const kind = e.target.value as typeof templates[number];
+                  if (kind) void act(async () => load({ presetId: (await window.cys.createWorkspacePreset(kind)).id }));
+                }}>
+                  <option value="">Choose a template</option>
+                  {templates.map(kind => <option key={kind} value={kind}>{kind[0]?.toUpperCase()}{kind.slice(1).replace('-', ' ')}</option>)}
+                </select>
+              </label>
+              <div className="ws-actions">
+                <button className="button button-light" onClick={() => void act(async () => load({ presetId: (await window.cys.duplicateWorkspacePreset(id)).id }))}><Copy size={15}/> Duplicate</button>
+                <button className="button button-light" onClick={() => void act(async () => {
+                  if (!window.confirm('Reset this workspace’s name, timing and intention to template defaults?')) return;
+                  await window.cys.resetWorkspacePreset(id);
+                  await load({ presetId: id });
+                })}><RotateCcw size={15}/> Reset</button>
+                {id !== home && <>
+                  <button className="button button-light" onClick={() => void act(async () => {
+                    if (config.isArchived) await window.cys.restoreWorkspacePreset(id);
+                    else await window.cys.archiveWorkspacePreset(id);
+                    await load({ presetId: id });
+                  })}><Archive size={15}/>{config.isArchived ? 'Restore' : 'Archive'}</button>
+                  <button className="button button-light" onClick={() => void act(async () => {
+                    if (!window.confirm('Delete “' + config.name + '”? Your previous session history will remain.')) return;
+                    await window.cys.deleteWorkspacePreset(id);
+                    await load({});
+                  })}><Trash2 size={15}/> Delete</button>
+                </>}
+              </div>
+            </section>
+            <section>
+              {pathPicker('terminalPath', 'Terminal', Terminal)}
+              {pathPicker('workingDirectory', 'Working directory', FolderOpen)}
+              <label>Application arguments<input maxLength={2048} value={config.launchArgs || ''} placeholder="Optional" onChange={e => edit({ launchArgs: e.target.value })}/></label>
+              <div className="ws-actions">
+                <button className="button button-light" onClick={() => void exportFile(true)}><Download size={15}/> Export template</button>
+                <button className="button button-light" onClick={() => void exportFile(false)}>Private copy</button>
+                <input type="file" ref={picker} hidden accept=".json" onChange={e => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  if (file) void act(async () => {
+                    if (file.size > 512 * 1024) throw new Error('Choose a workspace file smaller than 512 KB.');
+                    const imported = await window.cys.importWorkspacePreset(await file.text());
+                    await load({ presetId: imported.id });
+                    setMessage('Template imported. Choose trusted local apps and files again. Arguments and environment values were removed.');
+                  });
+                }}/>
+                <button className="button button-light" onClick={() => picker.current?.click()}><Upload size={15}/> Import</button>
+              </div>
+              <p>Exports use your saved settings. Templates omit paths, arguments and links.</p>
+            </section>
           </div>
-          <div className="workspace-path-field">
-            <div className="workspace-path-icon"><Code2 size={18}/></div>
-            <div className="workspace-path-copy"><strong>Primary application <em>Required</em></strong><span>{config.idePath ? fileName(config.idePath) : 'Choose the main application executable (.exe)'}</span>{config.idePath && <small title={config.idePath}>{config.idePath}</small>}</div>
-            <button className="button button-light workspace-browse" onClick={() => void browseExecutable('idePath')}><FolderOpen size={14}/> Browse</button>
-          </div>
-          <div className="workspace-path-field">
-            <div className="workspace-path-icon"><Folder size={18}/></div>
-            <div className="workspace-path-copy"><strong>Project folder <em>Required</em></strong><span>{config.projectPath ? fileName(config.projectPath) : 'Choose the folder you want to open'}</span>{config.projectPath && <small title={config.projectPath}>{config.projectPath}</small>}</div>
-            <button className="button button-light workspace-browse" onClick={() => void browseProject()}><FolderOpen size={14}/> Browse</button>
-          </div>
-          <div className="workspace-path-field optional">
-            <div className="workspace-path-icon"><Terminal size={18}/></div>
-            <div className="workspace-path-copy"><strong>Terminal <em>Optional</em></strong><span>{config.terminalPath ? fileName(config.terminalPath) : 'Open a terminal in your project folder'}</span>{config.terminalPath && <small title={config.terminalPath}>{config.terminalPath}</small>}</div>
-            {config.terminalPath ? <button className="button button-light workspace-browse" onClick={() => void setField('terminalPath', '')}><XCircle size={14}/> Remove</button> : <button className="button button-light workspace-browse" onClick={() => void browseExecutable('terminalPath')}><FolderOpen size={14}/> Add</button>}
-          </div>
-          <div className="workspace-path-field optional">
-            <div className="workspace-path-icon"><FolderOpen size={18}/></div>
-            <div className="workspace-path-copy"><strong>Working directory <em>Optional</em></strong><span>{config.workingDirectory ? fileName(config.workingDirectory) : 'Defaults to project folder'}</span>{config.workingDirectory && <small title={config.workingDirectory}>{config.workingDirectory}</small>}</div>
-            {config.workingDirectory ? <button className="button button-light workspace-browse" onClick={() => void setField('workingDirectory', '')}><XCircle size={14}/> Remove</button> : <button className="button button-light workspace-browse" onClick={() => void browseWorkingDirectory()}><FolderOpen size={14}/> Choose</button>}
-          </div>
-          <div className="workspace-url-field">
-            <label htmlFor="workspace-launch-args">Launch arguments <span>Optional · passed to application</span></label>
-            <div className="workspace-url-input"><Code2 size={16}/><input id="workspace-launch-args" value={config.launchArgs ?? ''} onChange={event => setField('launchArgs', event.target.value)} placeholder="e.g. --reuse-window --disable-telemetry"/><button onClick={() => setField('launchArgs', '')} title="Clear arguments"><XCircle size={15}/></button></div>
-          </div>
-          <div className="workspace-url-field">
-            <label htmlFor="workspace-docs">Documentation URL <span>Optional · HTTPS only</span></label>
-            <div className="workspace-url-input"><Globe size={16}/><input id="workspace-docs" value={config.docsUrl} onChange={event => setField('docsUrl', event.target.value)} placeholder="https://react.dev"/><button onClick={() => setField('docsUrl', '')} title="Clear documentation URL"><XCircle size={15}/></button></div>
-          </div>
-        </section>
+          <div className="ws-actions"><button className="button button-dark" disabled={!canSave} onClick={() => void act(async () => { await save(); setMessage('Workspace saved.'); })}>Save settings</button></div>
+        </details>
 
-        <section className="panel workspace-config-panel">
-          <div className="panel-heading"><div><div className="eyebrow">02 · YOUR INTENTION</div><h3>What matters this session?</h3></div><div className="workspace-mini-mark"><Sparkles size={17}/></div></div>
-          <label className="workspace-label" htmlFor="workspace-intention">Focus intention</label>
-          <textarea id="workspace-intention" className="workspace-intention-input" value={config.intentionTemplate} maxLength={160} onChange={event => setField('intentionTemplate', event.target.value)} placeholder="e.g. Complete Supabase authentication" rows={3}/>
-          <div className="workspace-number-row">
-            <label htmlFor="workspace-focus">Focus duration</label>
-            <select id="workspace-focus" value={config.focusMinutes} onChange={event => setField('focusMinutes', Number(event.target.value))}>
-              {[25, 40, 50, 60, 75, 90, 120].map(value => <option key={value} value={value}>{value} minutes</option>)}
+        <details className="ws-settings">
+          <summary>Activity rules for this workspace</summary>
+          <p>These rules override global app categories while this workspace is running.</p>
+          <form className="ws-actions" onSubmit={e => {
+            e.preventDefault();
+            void act(async () => {
+              await window.cys.saveWorkspaceAppRule({ presetId: id, appName: ruleName, category });
+              setRuleName('');
+              setRules(await window.cys.getWorkspaceAppRules(id));
+            });
+          }}>
+            <input className="ws-grow" aria-label="Application name" value={ruleName} maxLength={100} placeholder="App name, e.g. chrome.exe" onChange={e => setRuleName(e.target.value)}/>
+            <select aria-label="Application category" value={category} onChange={e => setCategory(e.target.value as AppCategory)}>
+              <option value="productive">Productive</option><option value="distracting">Distracting</option><option value="unclassified">Unclassified</option>
             </select>
-          </div>
-          <div className="workspace-number-row">
-            <label htmlFor="workspace-break">Break suggestion</label>
-            <select id="workspace-break" value={config.breakMinutes} onChange={event => setField('breakMinutes', Number(event.target.value))}>
-              {[5, 10, 15, 20].map(value => <option key={value} value={value}>{value} minutes</option>)}
-            </select>
-          </div>
-          <div className="workspace-number-row">
-            <label htmlFor="workspace-scout">Scout's presence</label>
-            <select id="workspace-scout" value={config.scoutMode} onChange={event => setField('scoutMode', event.target.value as WorkspaceConfig['scoutMode'])}>
-              <option value="quiet">Quiet companion</option>
-              <option value="encouraging">Encouraging</option>
-              <option value="playful">Playful</option>
-            </select>
-          </div>
-          <div className="workspace-scout-note"><img src="./assets/scout-happy.jpg" alt="Scout"/><div><strong>Scout will join your session.</strong><span>{scoutDescription(config.scoutMode)}</span></div></div>
-        </section>
-      </div>
+            <button className="button button-light" disabled={!ruleName.trim()}>Add rule</button>
+          </form>
+          {rules.map(rule => <div className="ws-item" key={rule.appName}>
+            <strong className="ws-grow">{rule.appName}</strong>{rule.category}
+            <button aria-label={'Remove ' + rule.appName} onClick={() => void act(async () => {
+              await window.cys.deleteWorkspaceAppRule({ presetId: id, appName: rule.appName });
+              setRules(await window.cys.getWorkspaceAppRules(id));
+            })}><X size={16}/></button>
+          </div>)}
+        </details>
 
-      <section className="panel workspace-rules-panel">
-        <div className="panel-heading"><div><div className="eyebrow">03 · WORKSPACE ACTIVITY RULES</div><h3>What counts as focused work here?</h3></div><span className="workspace-step-count">{workspaceRules.length} overrides</span></div>
-        <p className="small-muted">These rules apply only while this workspace run is actively running. Unlisted apps use your global app rules.</p>
-        <form className="workspace-rule-form" onSubmit={event => { event.preventDefault(); void addWorkspaceRule(); }}>
-          <input aria-label="Application name" value={ruleName} onChange={event => setRuleName(event.target.value)} placeholder="Application name, e.g. chrome.exe" maxLength={100}/>
-          <select aria-label="Application category" value={ruleCategory} onChange={event => setRuleCategory(event.target.value as AppCategory)}><option value="productive">Productive</option><option value="distracting">Distracting</option><option value="unclassified">Unclassified</option></select>
-          <button className="button button-light" type="submit" disabled={!ruleName.trim()}>Add rule</button>
-        </form>
-        <div className="workspace-rule-list">{workspaceRules.map(rule => <div className="workspace-rule-row" key={rule.appName}><strong>{rule.appName}</strong><span className={`category-tag ${rule.category}`}>{rule.category}</span><button className="icon-button" title={`Remove ${rule.appName} workspace override`} onClick={() => void window.cys.deleteWorkspaceAppRule({ presetId: config.id ?? 'coding-workspace-default', appName: rule.appName }).then(() => window.cys.getWorkspaceAppRules(config.id ?? 'coding-workspace-default').then(setWorkspaceRules)).catch(error => setLocalError(error instanceof Error ? error.message : 'Could not remove rule.'))}><XCircle size={15}/></button></div>)}</div>
-      </section>
-
-      <section className="workspace-privacy-note"><ShieldCheck size={17}/><div><strong>Your computer stays yours.</strong><span>Workspace launch only opens the applications and folder you selected. It launches safely with shell disabled, does not close existing apps or run scripts.</span></div></section>
-      <section className="panel workspace-history-panel"><div className="panel-heading"><div><div className="eyebrow">WORKSPACE HISTORY</div><h3>Recent workspace runs</h3></div><span className="workspace-step-count">{runHistory.length} recent</span></div>{runHistory.length ? <div className="workspace-run-history">{runHistory.map(run=><div className="workspace-run-history-row" key={run.id}><div className="workspace-run-history-copy"><strong>{run.presetName}</strong><span>{run.taskTitle}</span><small>{new Date(run.startedAt).toLocaleString()} · {run.focusMinutes} min planned</small></div><div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}><button className="button button-ghost" style={{ fontSize: '11px', padding: '3px 8px' }} onClick={() => void prepareRestore(run.id)}><RotateCcw size={12}/> Restore apps</button><span className={`workspace-run-status ${run.status}`}>{run.status.replaceAll('_',' ')}</span></div></div>)}</div> : <p className="small-muted">Your workspace runs will appear here after you start one.</p>}</section>
-      {activeSession && <div className="workspace-inline-error"><CircleAlert size={16}/>You already have an active focus session. Finish or cancel it before starting a workspace.</div>}
-      <div className="workspace-footer-actions">
-        <span><Clock3 size={14}/> {config.focusMinutes}-minute focus · {config.breakMinutes}-minute break suggestion</span>
-        <button className="button button-dark" onClick={() => void openPreview()} disabled={saving || !config.name.trim() || !config.intentionTemplate.trim() || Boolean(activeSession)}>{saving ? <Loader2 size={15} className="spin"/> : <ArrowRight size={15}/>} Preview launch</button>
-      </div>
+        <details className="ws-settings">
+          <summary>Recent sessions and launch history</summary>
+          <button className="button button-light" onClick={() => void act(async () => setAnalytics(analytics ? undefined : await window.cys.getWorkspaceAnalytics(30)))}>
+            {analytics ? 'Hide totals' : 'Show 30-day totals'}
+          </button>
+          {analytics && <section>
+            <p>{analytics.totalLaunches} launches · {analytics.successRate}% started · {analytics.partialFailureLaunches} with warnings · {analytics.failedLaunches} failed</p>
+            {analytics.mostUsedWorkspaces.map(w => <small key={w.presetName}>{w.presetName} · {w.runs} sessions · {w.focusMinutes} min planned</small>)}
+            {analytics.frequentAppFailures.map((a, i) => <small key={i}>{a.appLabel} failed {a.failureCount} times</small>)}
+          </section>}
+          {!history.length && <p>Your workspace sessions will appear here.</p>}
+          {history.map(run => <React.Fragment key={run.id}>
+            <div className="ws-item">
+              <div className="ws-grow"><strong>{run.taskTitle}</strong>
+                <small>{run.presetName} · {new Date(run.startedAt).toLocaleString()} · {run.focusStatus || run.status}</small>
+                <small>{run.actualSeconds !== undefined && elapsed(run.actualSeconds) + ' focused · '}{run.focusMinutes} min planned</small>
+              </div>
+              {run.presetId && run.focusSessionId && !activeSession && <button className="button button-light" onClick={() => void act(async () => {
+                await load({ runId: run.id });
+                heading.current?.focus();
+              })}>Continue</button>}
+              {run.focusSessionId && <button className="button button-light" onClick={() => void inspectApps(run.id)}>Review apps</button>}
+            </div>
+            {restore?.runId === run.id && <section className="ws-restore">
+              <h2>Reopen applications</h2>
+              <p>{restore.apps.length ? 'This reopens the selected apps. Unsaved edits and window positions depend on each app.' : 'This session has no saved applications.'}</p>
+              {restore.apps.map(app => {
+                const appId = app.appId || app.label;
+                return <label className="ws-item" key={appId}>
+                  <input type="checkbox" checked={selectedApps.includes(appId)} onChange={e =>
+                    setSelectedApps(e.target.checked ? [...selectedApps, appId] : selectedApps.filter(t => t !== appId))}/>
+                  <span className="ws-grow">{app.label}<small>{[app.executablePath, ...app.arguments].join(' ')}</small><small>{app.workingDirectory}</small></span>
+                </label>;
+              })}
+              <div className="ws-actions">
+                <button className="button button-light" onClick={() => setRestore(undefined)}>Close</button>
+                <button className="button button-dark" disabled={!selectedApps.length} onClick={() => void act(async () => {
+                  const restored = await window.cys.restoreWorkspaceRunState({ snapshot: restore, selectedAppIds: selectedApps, confirmRestore: true });
+                  setMessage(restored.message);
+                  if (restored.restored) setRestore(undefined);
+                  heading.current?.focus();
+                })}>Confirm restore</button>
+              </div>
+            </section>}
+          </React.Fragment>)}
+        </details>
+      </fieldset>
     </>}
-
-    {stage === 'preview' && preview && <>
-      <button className="workspace-back-link" onClick={() => setStage('setup')}><ArrowLeft size={15}/> Back to workspace setup</button>
-      <div className="workspace-preview-hero">
-        <div className="workspace-preview-copy"><div className="eyebrow">FINAL CHECK · {config.name.toUpperCase()}</div><h1>Scout is ready when you are.</h1><p>Review what will open and how your focus session will begin. Nothing launches until you explicitly confirm.</p></div>
-        <img src="./assets/scout-focused.jpg" alt="Scout is ready"/>
-      </div>
-      {localError && <div className="workspace-inline-error"><CircleAlert size={16}/>{localError}</div>}
-      <div className="workspace-preview-layout">
-        <section className="panel workspace-preview-panel">
-          <div className="panel-heading"><div><div className="eyebrow">LAUNCH CHECKLIST</div><h3>Your environment</h3></div><span className={`workspace-ready-pill ${preview.ready ? 'ready' : 'blocked'}`}><i/>{preview.ready ? 'Ready to launch' : 'Needs attention'}</span></div>
-          <div className="workspace-preview-items">
-            {items.map(item => <div className="workspace-preview-item" key={item.id}>
-              <div className={`workspace-item-status ${item.status}`}>{item.status === 'ready' ? <CheckCircle2 size={17}/> : item.status === 'not-configured' ? <span>—</span> : <CircleAlert size={17}/>}</div>
-              <div className="workspace-preview-item-copy"><strong>{item.label} {item.required && <em>Required</em>}</strong><span title={item.detail}>{item.detail}</span><small>{item.message}</small></div>
-              <span className={`workspace-item-label ${item.status}`}>{statusLabel(item.status)}</span>
-            </div>)}
-          </div>
-          {preview.blockingIssues.length > 0 && <div className="workspace-blocking-list"><strong>Before you can start</strong>{preview.blockingIssues.map(issue => <span key={issue}><CircleAlert size={14}/>{issue}</span>)}</div>}
-        </section>
-
-        <section className="panel workspace-session-summary">
-          <div className="eyebrow">YOUR FOCUS SESSION</div>
-          <h3>{config.intentionTemplate}</h3>
-          <div className="workspace-summary-metrics"><div><Clock3 size={17}/><span><strong>{config.focusMinutes} min</strong><small>Focus duration</small></span></div><div><Sparkles size={17}/><span><strong>{capitalize(config.scoutMode)}</strong><small>Scout presence</small></span></div></div>
-          <div className="workspace-summary-line"><span>Break suggestion</span><strong>{config.breakMinutes} minutes</strong></div>
-          <div className="workspace-summary-line"><span>Session tracking</span><strong>{isTrackingEnabled ? 'Enabled' : 'Off'}</strong></div>
-          {!isTrackingEnabled && <div className="workspace-tracking-warning"><ShieldCheck size={16}/><span>Activity tracking is off. Your applications and focus timer will start, but desktop app activity will not be recorded. Workspace launch will not force tracking on.</span></div>}
-          <div className="workspace-scout-confirm"><img src="./assets/scout-happy.jpg" alt="Scout"/><div><strong>Scout will be nearby.</strong><span>{scoutDescription(config.scoutMode)}</span></div></div>
-        </section>
-      </div>
-      <div className="workspace-confirm-bar">
-        <div><strong>Ready to begin?</strong><span>Only the items confirmed above will be opened. Explicit confirmation required.</span></div>
-        <div className="workspace-confirm-actions">
-          <button className="button button-light" onClick={() => setStage('setup')} disabled={launching}>Edit setup</button>
-          <button className="button button-dark" onClick={() => void confirmLaunch()} disabled={!preview.ready || launching}>{launching ? <Loader2 size={15} className="spin"/> : <Play size={15}/>} {launching ? 'Starting workspace…' : 'Confirm & start'}</button>
-        </div>
-      </div>
-    </>}
-
-    {stage === 'result' && result && <>
-      <div className="workspace-result-hero">
-        <div className={`workspace-result-icon ${result.started ? 'success' : 'failed'}`}>{result.started ? <CheckCircle2 size={28}/> : <CircleAlert size={28}/>}</div>
-        <div><div className="eyebrow">WORKSPACE LAUNCH RESULT</div><h1>{result.started ? 'Your workspace is ready.' : 'A little setup is still needed.'}</h1><p>{result.message}</p></div>
-      </div>
-      <section className="panel workspace-result-panel">
-        <div className="panel-heading"><div><div className="eyebrow">LAUNCH REPORT</div><h3>What happened</h3></div></div>
-        {result.launchResults.map(item => <LaunchResultRow key={item.id} item={item}/>)}
-      </section>
-      {result.started ? <div className="workspace-confirm-bar"><div><strong>Scout is with you.</strong><span>Your focus session has started. You can review it in the Focus room.</span></div><button className="button button-dark" onClick={onFocusRoom}>Go to focus room <ArrowRight size={15}/></button></div> : <div className="workspace-confirm-bar"><div><strong>Your focus session was not started.</strong><span>Fix the issue and try again. Successfully opened applications may remain open.</span></div><div className="workspace-confirm-actions"><button className="button button-light" onClick={() => setStage('setup')}><RotateCcw size={14}/> Edit setup</button><button className="button button-dark" onClick={() => void openPreview()}>Review again <ArrowRight size={15}/></button></div></div>}
-    </>}
-    {/* State Restoration Modal */}
-    {restoreSnapshot && (
-      <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.65)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '20px' }}>
-        <div style={{ background: 'var(--cys-card-bg, #1a1a24)', border: '1px solid var(--border, rgba(255,255,255,0.1))', borderRadius: '10px', maxWidth: '580px', width: '100%', padding: '20px' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
-            <h3 style={{ margin: 0 }}>Restore applications from run snapshot</h3>
-            <button className="icon-button" onClick={() => setRestoreSnapshot(null)}><XCircle size={18}/></button>
-          </div>
-          <p className="small-muted" style={{ margin: '0 0 12px' }}>
-            Select the applications you would like CaughtYouSlacking to relaunch for <strong>{restoreSnapshot.presetName}</strong>.
-          </p>
-          <div style={{ maxHeight: '200px', overflowY: 'auto', border: '1px solid var(--border, rgba(255,255,255,0.08))', borderRadius: '6px', padding: '8px', marginBottom: '12px' }}>
-            {restoreSnapshot.apps.map(app => {
-              const appId = app.appId || app.label;
-              const isChecked = selectedRestoreApps.includes(appId);
-              return (
-                <label key={appId} style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '6px', cursor: 'pointer' }}>
-                  <input
-                    type="checkbox"
-                    checked={isChecked}
-                    onChange={e => {
-                      if (e.target.checked) setSelectedRestoreApps([...selectedRestoreApps, appId]);
-                      else setSelectedRestoreApps(selectedRestoreApps.filter(id => id !== appId));
-                    }}
-                  />
-                  <div>
-                    <strong>{app.label}</strong>
-                    <div style={{ fontSize: '11px', color: 'var(--muted, #9ca3af)' }}>{app.executablePath}</div>
-                  </div>
-                </label>
-              );
-            })}
-          </div>
-          <div style={{ fontSize: '11px', background: 'var(--cys-card-subtle, rgba(255,255,255,0.03))', padding: '10px', borderRadius: '6px', marginBottom: '14px', borderLeft: '3px solid var(--accent, #6366f1)' }}>
-            <strong>Safety & OS Boundary:</strong>
-            <p style={{ margin: '4px 0 0' }}>{restoreSnapshot.limitations[0]}</p>
-          </div>
-          {restoreMessage && <div style={{ fontSize: '12px', marginBottom: '10px', color: restoreMessage.includes('failed') ? '#ef4444' : '#10b981' }}>{restoreMessage}</div>}
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
-            <button className="button button-light" onClick={() => setRestoreSnapshot(null)} disabled={restoring}>Cancel</button>
-            <button className="button button-dark" onClick={() => void executeRestore()} disabled={restoring || selectedRestoreApps.length === 0}>
-              {restoring ? <Loader2 size={14} className="spin"/> : <RotateCcw size={14}/>} Confirm restore
-            </button>
-          </div>
-        </div>
-      </div>
-    )}
-
-    {/* Analytics Modal */}
-    {showAnalytics && analyticsData && (
-      <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.65)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '20px' }}>
-        <div style={{ background: 'var(--cys-card-bg, #1a1a24)', border: '1px solid var(--border, rgba(255,255,255,0.1))', borderRadius: '10px', maxWidth: '640px', width: '100%', padding: '20px' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
-            <h3 style={{ margin: 0 }}>Workspace Run Analytics (Last 30 Days)</h3>
-            <button className="icon-button" onClick={() => setShowAnalytics(false)}><XCircle size={18}/></button>
-          </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '10px', marginBottom: '16px' }}>
-            <div style={{ padding: '10px', background: 'var(--cys-card-subtle, rgba(255,255,255,0.03))', borderRadius: '6px' }}>
-              <span style={{ fontSize: '11px', color: 'var(--muted, #9ca3af)' }}>Total launches</span>
-              <div style={{ fontSize: '18px', fontWeight: 700 }}>{analyticsData.totalLaunches}</div>
-            </div>
-            <div style={{ padding: '10px', background: 'var(--cys-card-subtle, rgba(255,255,255,0.03))', borderRadius: '6px' }}>
-              <span style={{ fontSize: '11px', color: 'var(--muted, #9ca3af)' }}>Success rate</span>
-              <div style={{ fontSize: '18px', fontWeight: 700, color: '#10b981' }}>{analyticsData.successRate}%</div>
-            </div>
-            <div style={{ padding: '10px', background: 'var(--cys-card-subtle, rgba(255,255,255,0.03))', borderRadius: '6px' }}>
-              <span style={{ fontSize: '11px', color: 'var(--muted, #9ca3af)' }}>Partial warnings</span>
-              <div style={{ fontSize: '18px', fontWeight: 700 }}>{analyticsData.partialFailureLaunches}</div>
-            </div>
-            <div style={{ padding: '10px', background: 'var(--cys-card-subtle, rgba(255,255,255,0.03))', borderRadius: '6px' }}>
-              <span style={{ fontSize: '11px', color: 'var(--muted, #9ca3af)' }}>Failed runs</span>
-              <div style={{ fontSize: '18px', fontWeight: 700, color: '#ef4444' }}>{analyticsData.failedLaunches}</div>
-            </div>
-          </div>
-
-          <div style={{ marginBottom: '14px' }}>
-            <strong>Most used workspaces:</strong>
-            {analyticsData.mostUsedWorkspaces.length === 0 ? <p className="small-muted">No runs recorded.</p> : (
-              <ul style={{ margin: '6px 0', paddingLeft: '18px', fontSize: '13px' }}>
-                {analyticsData.mostUsedWorkspaces.map(w => (
-                  <li key={w.presetName} style={{ marginBottom: '4px' }}>
-                    <strong>{w.presetName}</strong>: {w.runs} launch(es) · {w.focusMinutes} focus min planned
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-
-          {analyticsData.frequentAppFailures.length > 0 && (
-            <div style={{ marginBottom: '14px' }}>
-              <strong style={{ color: '#ef4444' }}>Frequent application launch issues:</strong>
-              <ul style={{ margin: '6px 0', paddingLeft: '18px', fontSize: '12px' }}>
-                {analyticsData.frequentAppFailures.map((f, i) => (
-                  <li key={i}>{f.appLabel} ({f.executablePath}): {f.failureCount} failure(s)</li>
-                ))}
-              </ul>
-            </div>
-          )}
-
-          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-            <button className="button button-dark" onClick={() => setShowAnalytics(false)}>Close</button>
-          </div>
-        </div>
-      </div>
-    )}
   </div>;
 }
-
-function LaunchResultRow({ item }: { item: WorkspaceLaunchResult }) {
-  const Icon = item.status === 'launched' ? CheckCircle2 : item.status === 'failed' ? XCircle : CircleAlert;
-  return <div className="workspace-result-row"><Icon className={item.status} size={17}/><div><strong>{item.label}</strong><span>{item.message}</span></div><em className={item.status}>{item.status}</em></div>;
-}
-
-function statusLabel(status: WorkspacePreview['items'][number]['status']) {
-  if (status === 'ready') return 'Ready';
-  if (status === 'not-configured') return 'Optional';
-  return 'Missing';
-}
-function scoutDescription(mode: WorkspaceConfig['scoutMode']) {
-  if (mode === 'encouraging') return 'Gentle reminders and milestone celebrations.';
-  if (mode === 'playful') return 'More expressive reactions and playful moments.';
-  return 'Quiet presence with important milestone reactions.';
-}
-function capitalize(value: string) { return value.charAt(0).toUpperCase() + value.slice(1); }

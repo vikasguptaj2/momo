@@ -4,7 +4,6 @@ import type { CompanionEvent, ScoutMood, ScoutPersonality } from '../shared/type
 import {
   resolveScoutAnimationState,
   getGestureReaction,
-  isVoiceEligible,
   type ScoutAnimationState,
   type ScoutGesture,
   type ScoutIdleAnimation,
@@ -12,47 +11,11 @@ import {
   type ScoutSoundCategory
 } from '../shared/scout_animation.js';
 import { playScoutSoundEffect } from './scout_audio.js';
-import { ScoutFallbackAvatar } from './ScoutFallbackAvatar.js';
+import { Scout, type Expression } from './Scout.js';
+import { ScoutChat } from './ScoutChat.js';
+import { X, GripHorizontal, VolumeX, Volume2, ChevronDown, PanelTopOpen } from 'lucide-react';
 import { isWithinQuietHours } from '../shared/schedule.js';
-import './styles.css';
 import './companion.css';
-
-const titleFor = (event: CompanionEvent): string => {
-  if (event.title) return event.title;
-  switch (event.kind) {
-    case 'focus':
-      return 'Focus mode, activated!';
-    case 'productive':
-      return 'Nice work. Keep going!';
-    case 'distraction':
-      return 'A gentle nudge';
-    case 'idle':
-      return 'Taking a little breather?';
-    case 'complete':
-      return 'You did it!';
-    case 'timer':
-      return 'Your planned time is up.';
-    case 'break':
-      return 'Rest is part of progress.';
-    case 'recovery':
-      return 'Good to have you back.';
-    case 'checkin':
-      return 'Thanks for checking in.';
-    case 'planning':
-      return 'Today’s intentions.';
-    case 'milestone':
-      return 'Milestone achieved!';
-    case 'task_complete':
-      return 'Task completed!';
-    case 'wrapup':
-      return 'Day complete.';
-    case 'welcome':
-    default:
-      return 'Scout is by your side.';
-  }
-};
-
-type BranchCategory = 'none' | 'start';
 
 function Companion() {
   const [event, setEvent] = useState<CompanionEvent>({
@@ -64,7 +27,6 @@ function Companion() {
   const [isMuted, setIsMuted] = useState(false);
   const [busy, setBusy] = useState(false);
   const [actionMessage, setActionMessage] = useState('');
-  const [branch, setBranch] = useState<BranchCategory>('none');
 
   // P1.15 Interactive & Animation states
   const [activeReaction, setActiveReaction] = useState<{
@@ -73,8 +35,9 @@ function Companion() {
     animation: ScoutAnimationState;
   } | null>(null);
   const [liveAnnouncement, setLiveAnnouncement] = useState('');
-  const [imageError, setImageError] = useState(false);
-  const [imageFallbackTried, setImageFallbackTried] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const [mood, setMood] = useState<Expression>();
+  const [sleeping, setSleeping] = useState(false);
   const [p1Prefs, setP1Prefs] = useState<Record<string, unknown>>({});
   const [quietHoursConfig, setQuietHoursConfig] = useState({
     timezone: 'UTC',
@@ -108,47 +71,25 @@ function Companion() {
     };
   }, []);
 
-  // Truthful local speech synthesis for Scout lines (strictly identical to displayed text)
-  const speakScoutLine = (text: string) => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    const isQuiet = isWithinQuietHours(
-      new Date(),
-      quietHoursConfig.quietStartTime,
-      quietHoursConfig.quietEndTime,
-      quietHoursConfig.timezone
-    );
-    const volume = typeof p1Prefs.soundVolume === 'number' ? p1Prefs.soundVolume : 70;
-    const voiceEnabled = Boolean(p1Prefs.voiceEnabled);
-
-    const check = isVoiceEligible(
-      text,
-      {
-        voiceEnabled,
-        isMuted,
-        isQuietHours: isQuiet,
-        volume
-      },
-      true
-    );
-
-    if (!check.canSpeak) return;
-
-    try {
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(check.textToSpeak);
-      utterance.volume = check.effectiveVolume;
-      utterance.rate = 1.0;
-      utterance.pitch = 1.0;
-
-      const voices = window.speechSynthesis.getVoices();
-      const localVoice = voices.find(v => v.localService) || voices[0];
-      if (localVoice) utterance.voice = localVoice;
-
-      window.speechSynthesis.speak(utterance);
-    } catch (err) {
-      console.warn('[companion] Speech synthesis error:', err);
-    }
+  const fold = () => { setExpanded(false); setMood(undefined); };
+  const toggle = () => {
+    if (expanded) fold();
+    else setExpanded(true);
+    void window.cys.scoutPanel(!expanded);
   };
+  useEffect(() => {
+    window.addEventListener('scout-fold', fold);
+    return () => {
+      window.removeEventListener('scout-fold', fold);
+      if (reactionTimerRef.current) clearTimeout(reactionTimerRef.current);
+    };
+  }, []);
+  useEffect(() => {
+    setSleeping(false);
+    if (expanded || event.kind === 'focus') return;
+    const timer = setTimeout(() => setSleeping(true), 90000);
+    return () => clearTimeout(timer);
+  }, [expanded, event]);
 
   // Load preferences, companion state and system settings
   useEffect(() => {
@@ -165,7 +106,7 @@ function Companion() {
       if (cat) {
         triggerSound(cat);
       }
-      speakScoutLine(ev.message);
+
     });
 
     // Listen for remote gestures triggered via IPC / main window
@@ -180,8 +121,8 @@ function Companion() {
       if (st.latestEvent) setEvent(st.latestEvent);
     }).catch(() => {});
 
-    void window.cys.p1GetState().then(st => {
-      if (st?.preferences) setP1Prefs(st.preferences);
+    void window.cys.scoutPreferences().then(st => {
+      setP1Prefs(st);
     }).catch(() => {});
 
     void window.cys.getProfile().then(p => {
@@ -211,7 +152,7 @@ function Companion() {
         motionMedia.removeEventListener('change', motionListener);
       }
     };
-  }, []);
+  }, [p1Prefs.soundEnabled, p1Prefs.soundVolume, isMuted, quietHoursConfig.timezone, expanded]);
 
   // Synchronize accessibility styles to companion window root
   useEffect(() => {
@@ -234,7 +175,7 @@ function Companion() {
       quietHoursConfig.timezone
     );
 
-    const soundEnabled = p1Prefs.soundEnabled !== false;
+    const soundEnabled = p1Prefs.soundEnabled === true;
     const volume = typeof p1Prefs.soundVolume === 'number' ? p1Prefs.soundVolume : 70;
 
     const categoryPreferences = {
@@ -271,7 +212,7 @@ function Companion() {
     setLiveAnnouncement(reaction.message);
 
     triggerSound(reaction.soundCategory);
-    speakScoutLine(reaction.message);
+
 
     reactionTimerRef.current = setTimeout(() => {
       setActiveReaction(null);
@@ -309,7 +250,7 @@ function Companion() {
     setActionMessage('');
     try {
       await window.cys.companionAction(action, targetPage);
-      setBranch('none');
+
     } catch (error) {
       setActionMessage(error instanceof Error ? error.message : 'Could not complete that action.');
     } finally {
@@ -343,208 +284,36 @@ function Companion() {
   const baseAnimationState = resolveScoutAnimationState(event.kind, event.mood, expressionStyle);
   const currentAnimationState: ScoutAnimationState = activeReaction ? activeReaction.animation : baseAnimationState;
 
-  // Determine image filename mood
-  const imageMoodMap: Record<ScoutAnimationState, string> = {
-    idle: 'resting',
-    focused: 'focused',
-    curious: 'thoughtful',
-    happy: 'happy',
-    concerned: 'concerned',
-    resting: 'resting',
-    encouraging: 'encouraging',
-    celebration: 'celebrating'
-  };
-  const currentImageMood = imageMoodMap[currentAnimationState] || 'happy';
-
-  const modeLabel = event.workspaceMode === 'playful' ? 'PLAYFUL SIDEKICK' : event.workspaceMode === 'encouraging' ? 'HERE TO CHEER YOU ON' : 'QUIET COMPANION';
-
-  return (
-    <main className={`companion-shell ${isReducedMotion ? 'reduced-motion' : ''} ${isAnimationPaused ? 'anim-paused' : ''}`}>
-      {/* Accessible live region for screen-readers */}
-      <div role="status" aria-live="polite" className="sr-only">
-        {liveAnnouncement}
-      </div>
-
-      <div className={`companion-card scout-companion-card ${event.kind} mode-${event.workspaceMode ?? 'quiet'}`}>
-        <div className="companion-drag" />
-        <div className="companion-topline">
-          <span><b>🐾</b> SCOUT · YOUR SIDEKICK</span>
-          <div className="companion-controls-row">
-            <button
-              className={`companion-mute-btn ${isMuted ? 'is-muted' : ''}`}
-              onClick={() => void toggleMute()}
-              title={isMuted ? 'Scout is muted for 1 hour (click to unmute)' : 'Mute Scout for 1 hour'}
-            >
-              {isMuted ? '🔇 Muted' : '🔔 Mute'}
-            </button>
-            <button className="companion-close" onClick={() => void window.cys.closeCompanion()} aria-label="Close companion">×</button>
-          </div>
-        </div>
-
-        <div className="companion-main">
-          {/* Interactive Scout Avatar */}
-          <div
-            className={`scout-avatar-container anim-${idleAnimation} ${activeReaction ? `avatar-reaction-${activeReaction.gesture}` : ''}`}
-            role="button"
-            tabIndex={0}
-            onClick={() => handleGesture('pet')}
-            onDoubleClick={(e) => {
-              e.preventDefault();
-              void act('start-short-focus');
-            }}
-            onContextMenu={(e) => {
-              e.preventDefault();
-              setBranch(prev => prev === 'none' ? 'start' : 'none');
-            }}
-            onKeyDown={(e) => {
-              if (e.key === ' ' || e.key === 'Enter') {
-                e.preventDefault();
-                handleGesture('pet');
-              }
-            }}
-            title="Click to pet Scout, double-click for 25m sprint, right-click for quick menu (1: Pet, 2: High-five, 3: Stretch, 4: Listen)"
-            aria-label={`Scout avatar expressing ${currentAnimationState}. Press Space or Enter to pet, double-click to start focus sprint, right-click for menu.`}
-          >
-            {!imageError ? (
-              <img
-                className="companion-scout-image"
-                src={`./assets/scout-${currentImageMood}.jpg`}
-                onError={(e) => {
-                  if (!imageFallbackTried) {
-                    setImageFallbackTried(true);
-                    (e.currentTarget as HTMLImageElement).src = './assets/scout-happy.jpg';
-                  } else {
-                    setImageError(true);
-                  }
-                }}
-                alt={`Scout looking ${currentAnimationState}`}
-              />
-            ) : (
-              <ScoutFallbackAvatar state={currentAnimationState} size={68} />
-            )}
-          </div>
-
-          <div className="companion-copy">
-            <strong>{titleFor(event)}</strong>
-            <p>{activeReaction ? activeReaction.message : event.message}</p>
-          </div>
-        </div>
-
-        {/* Gesture Palette Bar */}
-        <div className="scout-gestures-bar" aria-label="Interactive gestures">
-          <button
-            className="scout-gesture-btn"
-            onClick={() => handleGesture('pet')}
-            title="Pet Scout (Press 1 or Space)"
-            aria-label="Pet Scout"
-          >
-            <span>🐾</span> Pet <kbd>1</kbd>
-          </button>
-          <button
-            className="scout-gesture-btn"
-            onClick={() => handleGesture('highfive')}
-            title="High-five Scout (Press 2)"
-            aria-label="High-five Scout"
-          >
-            <span>✋</span> High-five <kbd>2</kbd>
-          </button>
-          <button
-            className="scout-gesture-btn"
-            onClick={() => handleGesture('stretch')}
-            title="Take a breath & stretch (Press 3)"
-            aria-label="Stretch and breathe"
-          >
-            <span>🧘</span> Stretch <kbd>3</kbd>
-          </button>
-          <button
-            className="scout-gesture-btn"
-            onClick={() => handleGesture('listen')}
-            title="Ask Scout to listen (Press 4)"
-            aria-label="Ask Scout to listen"
-          >
-            <span>👂</span> Listen <kbd>4</kbd>
-          </button>
-        </div>
-
-        {/* Authored Event Choices / Branches */}
-        {event.choices && event.choices.length > 0 && branch === 'none' && (
-          <div className="companion-choices">
-            {event.choices.map(choice => (
-              <button
-                key={choice.title}
-                className="companion-choice-btn"
-                disabled={busy}
-                onClick={() => void act(choice.action as never, choice.targetPage)}
-              >
-                <span><b>{choice.title}</b>{choice.detail ? <small style={{ display: 'block', opacity: 0.8 }}>{choice.detail}</small> : null}</span>
-                <span>→</span>
-              </button>
-            ))}
-          </div>
-        )}
-
-        {/* Distraction Recovery Toolbar */}
-        {event.kind === 'distraction' && (
-          <div className="companion-recovery-actions">
-            <button disabled={busy} onClick={() => void act('resume-focus')}>Back to work</button>
-            <button disabled={busy} onClick={() => void act('take-break')}>Take a break</button>
-            <button disabled={busy} onClick={() => void window.cys.recordRecovery({ action: 'replan', appName: event.appName ?? '' })}>Replan</button>
-            <button disabled={busy} onClick={() => void window.cys.recordRecovery({ action: 'snooze', appName: event.appName ?? '', minutes: 10 })}>Snooze 10m</button>
-            <button disabled={busy} onClick={() => void window.cys.recordRecovery({ action: 'intentional', appName: event.appName ?? '' })}>Intentional</button>
-            <button disabled={busy} onClick={() => void window.cys.recordRecovery({ action: 'dismiss', appName: event.appName ?? '' })}>Dismiss</button>
-          </div>
-        )}
-
-        {/* Quick Branch Triggers */}
-        {branch === 'none' && !event.choices?.length && event.kind !== 'distraction' && (
-          <div className="companion-quick-actions">
-            <button disabled={busy} onClick={() => void act('start-short-focus')}>Start 25 min</button>
-            <button disabled={busy} onClick={() => void act('motivate')}>Motivate me</button>
-            <button disabled={busy} onClick={() => setBranch('start')}>Help me start</button>
-          </div>
-        )}
-
-        {/* Branch: Help Me Start */}
-        {branch === 'start' && (
-          <div className="companion-choices">
-            <button className="companion-choice-btn" disabled={busy} onClick={() => void act('start-short-focus')}>
-              <span><b>Start 25 min sprint</b><small style={{ display: 'block', opacity: 0.8 }}>Begin with today's primary mission</small></span>
-              <span>→</span>
-            </button>
-            <button className="companion-choice-btn" disabled={busy} onClick={() => void act('open-missions')}>
-              <span><b>Choose a mission</b><small style={{ display: 'block', opacity: 0.8 }}>Review your task board</small></span>
-              <span>→</span>
-            </button>
-            <button className="companion-choice-btn" disabled={busy} onClick={() => void act('open-workspaces')}>
-              <span><b>Launch workspace</b><small style={{ display: 'block', opacity: 0.8 }}>Open Coding, Study or Design workspace</small></span>
-              <span>→</span>
-            </button>
-            <button className="companion-nav-pill" style={{ alignSelf: 'flex-start', marginTop: 4 }} onClick={() => setBranch('none')}>Back</button>
-          </div>
-        )}
-
-        {/* Quick App Navigation Pills */}
-        <div className="companion-nav-pills">
-          <span style={{ fontSize: 9, opacity: 0.6, alignSelf: 'center', marginRight: 2 }}>JUMP TO:</span>
-          <button className="companion-nav-pill" onClick={() => void act('open-missions')}>Missions</button>
-          <button className="companion-nav-pill" onClick={() => void act('open-workspaces')}>Workspaces</button>
-          <button className="companion-nav-pill" onClick={() => void act('open-focus')}>Focus</button>
-          <button className="companion-nav-pill" onClick={() => void act('open-journal')}>Journal</button>
-          <button className="companion-nav-pill" onClick={() => void act('open-dashboard')}>App</button>
-        </div>
-
-        {actionMessage && <div className="companion-action-message">{actionMessage}</div>}
-        <div className="companion-foot">
-          <span>{modeLabel} · YOUR PERSONAL ACCOUNTABILITY PARTNER</span>
-          <b>✦</b>
-        </div>
-      </div>
-    </main>
-  );
+  const figure = <Scout size={expanded ? 91 : 124} mood={mood ?? activeReaction?.animation ?? (sleeping ? 'resting' : currentAnimationState)} still={isAnimationPaused || idleAnimation === 'none'}/>;
+  if (!expanded) return <div className="ambient">
+    <button className="scout-open" aria-label="Talk to Scout" title="Talk to Scout" onClick={toggle}>{figure}</button>
+    <div className="grip" title="Drag Scout"><GripHorizontal size={16}/></div>
+    <button className="hide-scout" aria-label="Hide Scout" onClick={() => void window.cys.closeCompanion()}><X size={14}/></button>
+    {event.canRecover && <span className="prompt-dot" aria-label="Recovery options available"/>}
+  </div>;
+  return <main className="scout-pop">
+    <header><div className="move-scout"><GripHorizontal size={16}/> Scout</div>
+      <button aria-label="Open Today" onClick={() => void act('open-dashboard')}><PanelTopOpen size={17}/></button>
+      <button aria-label={isMuted ? 'Unmute Scout' : 'Mute Scout for an hour'} onClick={() => void toggleMute()}>{isMuted ? <VolumeX size={17}/> : <Volume2 size={17}/>}</button>
+      <button aria-label="Collapse" onClick={toggle}><ChevronDown size={18}/></button>
+      <button aria-label="Hide Scout" onClick={() => void window.cys.closeCompanion()}><X size={17}/></button>
+    </header>
+    <div className="pop-event">
+      <button title="Pet Scout" aria-label="Pet Scout" onClick={() => handleGesture('pet')}>{figure}</button>
+      <span role="status">{actionMessage || activeReaction?.message || event.message}</span>
+    </div>
+    <ScoutChat floating onMood={setMood}/>
+    <div className="pop-options">
+      {event.canRecover && (['replan', 'snooze', 'intentional', 'dismiss'] as const).map((action,i) =>
+        <button key={action} onClick={() => void window.cys.recordRecovery({ action, appName: event.appName }).catch(err => setActionMessage(err.message))}>{['Replan','Snooze','Intentional','Dismiss'][i]}</button>)}
+      {event.choices?.map(choice => <button key={choice.title} disabled={busy} onClick={() => void act(choice.action as never, choice.targetPage)}>{choice.title}</button>)}
+      <button disabled={busy} onClick={() => void act('open-workspaces')}>Workspaces</button>
+      <button disabled={busy} onClick={() => void act('open-focus')}>Focus</button>
+      <button disabled={busy} onClick={() => void act('take-break')}>Take a break</button>
+    </div>
+    <div className="pop-options gestures">{(['pet','highfive','stretch','listen'] as const).map((gesture,i) =>
+      <button key={gesture} onClick={() => handleGesture(gesture)}>{['Pet','High five','Stretch','Listen'][i]}</button>)}</div>
+  </main>;
 }
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
-    <Companion />
-  </React.StrictMode>
-);
+ReactDOM.createRoot(document.getElementById('root')!).render(<Companion/>);

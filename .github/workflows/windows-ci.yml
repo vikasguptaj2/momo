@@ -58,3 +58,6 @@ jobs:
 
       - name: Build Electron application
         run: npm run build
+
+      - name: Verify account gating, onboarding and Scout workspaces in Electron
+        run: node scripts/smoke-account.cjs

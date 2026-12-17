@@ -2,6 +2,22 @@ import { contextBridge, ipcRenderer } from 'electron';
 import type { CysApi, CompanionEvent, DashboardData, WorkspaceConfig, WorkspacePreview, WorkspaceStartResult, UserProfile, CreateTaskInput, UpdateTaskInput, CreateProjectInput, UpdateProjectInput, SaveDailyPlanInput, SaveMoodCheckinInput, UpdateMoodCheckinInput, SaveReflectionInput, UpdateReflectionInput, RecoveryResponseInput, WorkspacePreset, P1JournalInput, P1RitualInput, P2State, P2Analytics, P2AutomationInput, P2WorkspaceAppInput, P2WebsiteRuleInput, P2ProtectionProfileInput, P2ProtectionRuleInput, P2CustomizationInput } from '../shared/types.js';
 
 const api: CysApi = {
+  account: request => ipcRenderer.invoke('account:request', request),
+  cloud: command => ipcRenderer.invoke('cloud:command', command),
+  remember: text => ipcRenderer.invoke('scout:remember', text),
+  scout: input => ipcRenderer.invoke('scout:ask', input),
+  voice: request => ipcRenderer.invoke('scout:voice', request),
+  scoutPanel: expanded => ipcRenderer.invoke('scout:panel', expanded),
+  scoutPreferences: () => ipcRenderer.invoke('scout:preferences'),
+  latestWork: runId => ipcRenderer.invoke('work:latest', runId),
+  prepareWork: input => ipcRenderer.invoke('work:prepare', input),
+  confirmWork: token => ipcRenderer.invoke('work:confirm', token),
+  pickWorkspaceFile: () => ipcRenderer.invoke('workspace:pick-file'),
+  onWorkRequest: callback => {
+    const listener = (_event: Electron.IpcRendererEvent, request: import('../shared/work.js').WorkRequest) => callback(request);
+    ipcRenderer.on('work:open', listener);
+    return () => ipcRenderer.removeListener('work:open', listener);
+  },
   p1GetState: () => ipcRenderer.invoke('p1:get-state'),
   p1SavePreference: (key, value) => ipcRenderer.invoke('p1:save-preference', key, value),
   p1AddJournal: input => ipcRenderer.invoke('p1:add-journal', input),
@@ -159,7 +175,6 @@ const api: CysApi = {
   pickWorkspaceExecutable: () => ipcRenderer.invoke('workspace:pick-executable') as Promise<string | null>,
   pickWorkspaceFolder: () => ipcRenderer.invoke('workspace:pick-folder') as Promise<string | null>,
   previewWorkspace: input => ipcRenderer.invoke('workspace:preview', input) as Promise<WorkspacePreview>,
-  startWorkspace: input => ipcRenderer.invoke('workspace:start', input) as Promise<WorkspaceStartResult>,
   exportWorkspacePreset: (id, options) => ipcRenderer.invoke('workspace:export', id, options) as Promise<import('../shared/types.js').WorkspaceExportPackage>,
   importWorkspacePreset: pkg => ipcRenderer.invoke('workspace:import', pkg) as Promise<WorkspacePreset & { pathsForReview?: string[]; secretsStrippedCount?: number }>,
   createWorkspaceProfile: (baseWorkspaceId, name, overrides) => ipcRenderer.invoke('workspace:create-profile', baseWorkspaceId, name, overrides) as Promise<WorkspacePreset>,
@@ -219,6 +234,7 @@ const api: CysApi = {
   getReport: date => ipcRenderer.invoke('report:get', date),
   getSettings: () => ipcRenderer.invoke('settings:get'),
   updateSettings: patch => ipcRenderer.invoke('settings:update', patch),
+  completeSetup: draft => ipcRenderer.invoke('setup:complete', draft),
   deleteHistory: () => ipcRenderer.invoke('history:delete'),
   routinesList: () => ipcRenderer.invoke('routines:list'),
   createRoutine: input => ipcRenderer.invoke('routines:create', input),

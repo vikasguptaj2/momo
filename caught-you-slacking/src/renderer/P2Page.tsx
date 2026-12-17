@@ -31,18 +31,16 @@ const parseArray=(v:unknown):string[]=>{try{const r=JSON.parse(String(v??'[]'));
 const shortDate=(v:unknown)=>{const d=new Date(String(v??''));return Number.isNaN(d.getTime())?'Not scheduled':d.toLocaleString();};
 const minutes=(n:number)=>`${Math.floor(n/60)}h ${n%60}m`;
 
-export default function P2Page(){
-  const [tab,setTab]=useState<Tab>('automation');const [state,setState]=useState<P2State|null>(null);const [analytics,setAnalytics]=useState<P2Analytics|null>(null);const [presets,setPresets]=useState<WorkspacePreset[]>([]);const [days,setDays]=useState(30);const [busy,setBusy]=useState(false);const [message,setMessage]=useState('');const [error,setError]=useState('');
-  const load=async()=>{try{const [next,presetList]=await Promise.all([window.cys.p2GetState(),window.cys.listWorkspacePresets()]);setState(next);setPresets(presetList);const active=next.activeCustomization?.config;applyThemePreferences((active ?? {}) as Record<string, unknown>);const root=document.documentElement;root.dataset.cysReducedMotion=String(Boolean(active?.reducedMotion));root.dataset.focusMinutes=String(active?.focusMinutes??50);root.dataset.breakMinutes=String(active?.breakMinutes??10);setError('')}catch(e){setError(e instanceof Error?e.message:'Could not load P2 data.')}};
+export function P2Page({ tab }: { tab: Tab }){
+  const [state,setState]=useState<P2State|null>(null);const [analytics,setAnalytics]=useState<P2Analytics|null>(null);const [presets,setPresets]=useState<WorkspacePreset[]>([]);const [days,setDays]=useState(30);const [busy,setBusy]=useState(false);const [message,setMessage]=useState('');const [error,setError]=useState('');
+  const load=async()=>{try{const [next,presetList]=await Promise.all([window.cys.p2GetState(),window.cys.listWorkspacePresets()]);setState(next);setPresets(presetList);const active=next.activeCustomization?.config;applyThemePreferences((active ?? {}) as Record<string, unknown>);const root=document.documentElement;root.dataset.cysReducedMotion=String(Boolean(active?.reducedMotion));root.dataset.focusMinutes=String(active?.focusMinutes??50);root.dataset.breakMinutes=String(active?.breakMinutes??10);setError('')}catch(e){setError(e instanceof Error?e.message:'Could not load this section.')}};
   const loadAnalytics=async(range: number | { days?: number; startDate?: string; endDate?: string } = days)=>{try{setAnalytics(await window.cys.p2GetAnalytics(range))}catch(e){setError(e instanceof Error?e.message:'Could not load analytics.')}};
-  useEffect(()=>{void load();void loadAnalytics(30);},[]);
+  useEffect(()=>{void load();if(tab==='analytics')void loadAnalytics(30);},[]);
   const act=async(fn:()=>Promise<unknown>,success='Saved.'):Promise<boolean>=>{setBusy(true);setError('');setMessage('');try{await fn();await load();if(tab==='analytics')await loadAnalytics();setMessage(success);return true}catch(e){setError(e instanceof Error?e.message:'Action failed.');return false}finally{setBusy(false)}};
-  const tabs:[Tab,string,React.ElementType][]=[['automation','Routine automation',Workflow],['workspace','Workspace groups',Layers],['browser','Browser awareness',Globe],['calendar','Calendar',CalendarDays],['protection','Focus protection',Shield],['analytics','Analytics & export',Activity],['customize','Customization',SlidersHorizontal]];
-  if(!state)return <div className="page-content"><section className="panel">{error||'Loading advanced productivity features…'}</section></div>;
+  if(!state)return <div className="page-content"><section className="panel">{error||'Opening…'}</section></div>;
   return <div className="page-content p2-page">
-    <div className="page-heading"><div><div className="eyebrow">P2 · ADVANCED PRODUCTIVITY</div><h1>Make your workspace work for you.</h1><p>Automation, browser awareness, calendar planning, focus protection and deeper insight — stored locally and controlled by you.</p></div><button className="button button-light" onClick={()=>void load()}><RefreshCw size={15}/> Refresh</button></div>
-    <div className="p2-summary-grid"><div className="p2-summary"><span>Automations</span><strong>{state.totals.automations}</strong><small>Saved schedules</small></div><div className="p2-summary"><span>Website rules</span><strong>{state.totals.websiteRules}</strong><small>Domain classifications</small></div><div className="p2-summary"><span>Browser time today</span><strong>{minutes(Math.floor(state.browserSummary.seconds/60))}</strong><small>{state.browserSummary.domains} domains · {state.browserSummary.sessions} activity samples</small></div><div className="p2-summary"><span>Calendar connections</span><strong>{state.calendarConnections.filter(x=>Boolean(x.connected)).length}</strong><small>Connected providers</small></div></div>
-    <div className="p2-tabs">{tabs.map(([id,label,Icon])=><button key={id} className={tab===id?'selected':''} onClick={()=>{setTab(id);setMessage('');setError('')}}><Icon size={16}/>{label}</button>)}</div>
+    <div className="page-heading"><h1>{{ automation: 'Reminders & automation', workspace: 'Applications', calendar: 'Calendar', analytics: 'Trends & export', browser: 'Browser', protection: 'Focus protection', customize: 'Appearance' }[tab]}</h1>
+      <button className="button button-light" onClick={()=>{void load();if(tab==='analytics')void loadAnalytics();}}><RefreshCw size={15}/> Refresh</button></div>
     {message&&<div className="success-banner">{message}</div>}{error&&<div className="error-banner">{error}</div>}
     {tab==='automation'&&<AutomationTab state={state} presets={presets} busy={busy} act={act}/>}
     {tab==='workspace'&&<WorkspaceAppsTab state={state} presets={presets} busy={busy} act={act} setError={setError}/>}
@@ -252,7 +250,7 @@ function AutomationTab({state,presets,busy,act}:{state:P2State;presets:Workspace
     <section className="panel p2-panel">
       <div className="panel-heading">
         <div>
-          <div className="eyebrow">P2.19 · WORKFLOW ENGINE</div>
+          <div className="eyebrow">WORKFLOW ENGINE</div>
           <h3>{editingId ? 'Edit routine automation' : 'Create an advanced routine'}</h3>
         </div>
         <span className="p2-status"><Clock size={13}/> Runs safely while desktop app is active</span>
@@ -783,7 +781,7 @@ function WorkspaceAppsTab({state,presets,busy,act,setError}:{state:P2State;prese
     <section className="panel p2-panel">
       <div className="panel-heading">
         <div>
-          <div className="eyebrow">P2.20 · ADVANCED APPLICATION GROUPS</div>
+          <div className="eyebrow">ADVANCED APPLICATION GROUPS</div>
           <h3>Extend an existing workspace</h3>
         </div>
       </div>
@@ -914,7 +912,7 @@ function BrowserTab({state,presets,busy,act}:{state:P2State;presets:WorkspacePre
     <section className="panel p2-panel">
       <div className="panel-heading">
         <div>
-          <div className="eyebrow">P2.21 · LOCAL LOOPBACK BRIDGE</div>
+          <div className="eyebrow">LOCAL LOOPBACK BRIDGE</div>
           <h3>Extension connection & bridge status</h3>
         </div>
         <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
@@ -1210,7 +1208,7 @@ function CalendarTab({state,busy,act}:{state:P2State;busy:boolean;act:(fn:()=>Pr
     <section className="panel p2-panel">
       <div className="panel-heading">
         <div>
-          <div className="eyebrow">P2.22 · PROVIDER CONNECTIONS</div>
+          <div className="eyebrow">PROVIDER CONNECTIONS</div>
           <h3>Calendar integrations</h3>
         </div>
       </div>
@@ -1716,7 +1714,7 @@ function ProtectionTab({state,presets,busy,act}:{state:P2State;presets:Workspace
     <section className="panel p2-panel" style={{ borderLeft: protState?.isOverridden ? '4px solid #f85149' : (protState?.isPaused ? '4px solid #f59e0b' : (activeProfile ? '4px solid #2ea043' : undefined)) }}>
       <div className="panel-heading">
         <div>
-          <div className="eyebrow">P2.23 · ADVANCED FOCUS PROTECTION</div>
+          <div className="eyebrow">ADVANCED FOCUS PROTECTION</div>
           <h3>Live protection status & controls</h3>
         </div>
         <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
@@ -2177,7 +2175,6 @@ function AnalyticsTab({analytics,days,setDays,loadAnalytics,busy,act}:{analytics
 
   // Import preview state
   const [importPreview, setImportPreview] = useState<DataImportPreviewResult | null>(null);
-  const [importJsonRaw, setImportJsonRaw] = useState<string>('');
   const [importMode, setImportMode] = useState<'merge' | 'replace'>('merge');
 
   const loadBackups = async () => {
@@ -2240,9 +2237,8 @@ function AnalyticsTab({analytics,days,setDays,loadAnalytics,busy,act}:{analytics
   const handleExecuteImport = async () => {
     if (!importPreview) return;
     await act(async () => {
-      await window.cys.p2ExecuteDataImport(importJsonRaw || '', importMode);
+      await window.cys.p2ExecuteDataImport(importPreview.token || '', importMode);
       setImportPreview(null);
-      setImportJsonRaw('');
       await loadAnalytics();
       await loadBackups();
     }, `Data package successfully imported in ${importMode} mode.`);
@@ -2253,7 +2249,7 @@ function AnalyticsTab({analytics,days,setDays,loadAnalytics,busy,act}:{analytics
     <section className="panel p2-panel">
       <div className="panel-heading">
         <div>
-          <div className="eyebrow">P2.24 · ADVANCED ANALYTICS</div>
+          <div className="eyebrow">ADVANCED ANALYTICS</div>
           <h3>Productivity insights & calculation engine</h3>
         </div>
         <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
@@ -2514,7 +2510,7 @@ function AnalyticsTab({analytics,days,setDays,loadAnalytics,busy,act}:{analytics
     <section className="panel p2-panel">
       <div className="panel-heading">
         <div>
-          <div className="eyebrow">P2.24 · DATA PORTABILITY & EXPORTS</div>
+          <div className="eyebrow">DATA PORTABILITY & EXPORTS</div>
           <h3>Export, import, and backup your workspace</h3>
         </div>
       </div>
@@ -2621,17 +2617,17 @@ function AnalyticsTab({analytics,days,setDays,loadAnalytics,busy,act}:{analytics
             </label>
             <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', cursor: 'pointer' }}>
               <input type="radio" name="importMode" checked={importMode === 'replace'} onChange={() => setImportMode('replace')}/>
-              <span>Replace mode (Clean import)</span>
+              <span>Replace the listed records and remove existing records in those categories</span>
             </label>
           </div>
 
           <div style={{ display: 'flex', gap: '10px', marginTop: '12px' }}>
             <button
               className="button button-dark"
-              disabled={busy}
+              disabled={busy || !importPreview.valid || !importPreview.totalRecords}
               onClick={() => void handleExecuteImport()}
             >
-              <Check size={14}/> Execute import (Automatic pre-import backup created)
+              <Check size={14}/> Back up and import
             </button>
             <button className="button button-ghost" onClick={() => setImportPreview(null)}>Cancel</button>
           </div>
@@ -2643,7 +2639,7 @@ function AnalyticsTab({analytics,days,setDays,loadAnalytics,busy,act}:{analytics
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
           <div>
             <h4 style={{ margin: 0 }}>SQLite Database Backups ({backups.length})</h4>
-            <span className="small-muted">Automated WAL checkpoints, integrity checks, and staged atomic restore.</span>
+            <span className="small-muted">Account backups use Windows encryption. An exported SQLite copy is unencrypted. Keep it private.</span>
           </div>
           <button
             className="button button-light"
@@ -3073,7 +3069,7 @@ function CustomizeTab({state,busy,act,setError}:{state:P2State;busy:boolean;act:
     <section className="panel p2-panel">
       <div className="panel-heading">
         <div>
-          <div className="eyebrow">P2.25 · CUSTOMIZATION & PERSONALIZATION</div>
+          <div className="eyebrow">CUSTOMIZATION & PERSONALIZATION</div>
           <h3>Active Environment & Precedence</h3>
         </div>
       </div>

@@ -149,6 +149,7 @@ export const workspaceConfigSchema = z.object({
   longBreakEvery: z.number().int().min(2).max(8),
   idePath: z.string().max(2048),
   projectPath: z.string().max(2048),
+  resourcePath: z.string().max(2048).optional(),
   terminalPath: z.string().max(2048),
   terminalProfile: z.enum(['default', 'pwsh', 'cmd', 'wt', 'gitbash', 'custom']).optional(),
   docsUrl: z.string().max(2048),

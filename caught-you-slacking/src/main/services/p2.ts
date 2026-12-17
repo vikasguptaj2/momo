@@ -132,6 +132,8 @@ const isTime = (value: string) => /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
 function assertProvider(provider: unknown): asserts provider is Provider { if (provider !== 'google' && provider !== 'microsoft') throw new Error('Unsupported calendar provider.'); }
 const assertBoolean = (value: unknown, label: string) => { if (typeof value !== 'boolean') throw new Error(`${label} must be true or false.`); };
 
+import { canImportWork, redactWorkspace } from './portable.js';
+
 export class P2Service {
   private actionExecutor?: (action: P2WorkflowAction, stepName: string) => Promise<string>;
   private contextProvider?: () => Promise<P2ConditionContext> | P2ConditionContext;
@@ -1276,7 +1278,7 @@ export class P2Service {
     const delay = Math.max(0, Math.min(60, Math.floor(input.delaySeconds ?? 0)));
     const req = input.required ? 1 : 0;
     const hc = ['process_spawn', 'file_exists', 'http_ping', 'none'].includes(input.healthCheck ?? '') ? input.healthCheck! : 'process_spawn';
-    const target = safeText(input.healthCheckTarget ?? '', 1024, 'health check target');
+    const target = input.healthCheckTarget ? safeText(input.healthCheckTarget, 1024, 'health check target') : '';
     const display = Math.max(0, Math.min(10, Math.floor(input.targetDisplayIndex ?? 0)));
     const id=input.id??randomUUID(),now=iso();
     const dependsJson = JSON.stringify(input.dependsOn ?? []);
@@ -2503,9 +2505,12 @@ export class P2Service {
        ORDER BY t.created_at ASC`
     ).all() as RawTask[];
 
+    // A long review can stream one contiguous group at a time without sorting
+    // the full year in a temporary B-tree. Short ranges use the timestamp index.
+    const groupIndex = span >= 180 && this.storage ? 'INDEXED BY idx_activity_totals' : '';
     const rawActivitySegments = this.db.prepare(
       `SELECT app_name, category, SUM(duration_seconds) AS duration_seconds
-       FROM activity_segments WHERE started_at >= ? AND started_at <= ?
+       FROM activity_segments ${groupIndex} WHERE started_at >= ? AND started_at <= ?
        GROUP BY app_name, category`
     ).all(since, to) as RawActivitySegment[];
 
@@ -2771,7 +2776,7 @@ export class P2Service {
 
   exportAllData(): DataExportPackage {
     const TABLES = [
-      'user_profile', 'tasks', 'projects', 'daily_plans', 'focus_sessions', 'break_sessions',
+      'user_profile', 'tasks', 'projects', 'daily_plan_items', 'breadcrumbs', 'task_history', 'idle_segments', 'focus_sessions', 'break_sessions',
       'session_reflections', 'break_reflections', 'mood_checkins', 'activity_segments', 'app_rules',
       'distraction_events', 'recovery_events', 'workspace_presets', 'workspace_runs',
       'p1_journal', 'p1_rituals', 'p1_ritual_completions', 'p1_unlocks', 'p1_weekly_reviews', 'p1_preferences',
@@ -2798,7 +2803,7 @@ export class P2Service {
     for (const table of TABLES) {
       try {
         const rows = this.db.prepare(`SELECT * FROM ${table}`).all();
-        pkg.tables[table] = rows;
+        pkg.tables[table] = redactWorkspace(table, rows as Record<string, unknown>[]);
         pkg.recordCounts[table] = rows.length;
       } catch {
         pkg.tables[table] = [];
@@ -2876,6 +2881,10 @@ export class P2Service {
       const incomingCount = rows.length;
       if (incomingCount === 0) continue;
 
+      if (!canImportWork(tableName, rows)) {
+        warnings.push('Skipped ' + tableName + '. Import accepts work records and closed sessions only. Use a trusted database backup for device settings and applications.');
+        continue;
+      }
       totalRecords += incomingCount;
 
       const tableExists = this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(tableName);
@@ -2896,7 +2905,8 @@ export class P2Service {
       const pks = (this.db.pragma(`table_info(${tableName})`) as Array<{ name: string; pk: number }>)
         .filter(col => col.pk > 0)
         .map(col => col.name);
-      const pkCol = pks[0] || 'id';
+      if (!pks.length) pks.push('id');
+      const lookup = this.db.prepare(`SELECT * FROM ${tableName} WHERE ${pks.map(k => k + ' = ?').join(' AND ')}`);
 
       let toInsert = 0;
       let toUpdate = 0;
@@ -2905,13 +2915,7 @@ export class P2Service {
 
       for (const row of rows) {
         if (!row || typeof row !== 'object') continue;
-        const pkVal = (row as Record<string, unknown>)[pkCol];
-        if (pkVal === undefined || pkVal === null) {
-          toInsert++;
-          continue;
-        }
-
-        const existing = this.db.prepare(`SELECT * FROM ${tableName} WHERE ${pkCol} = ?`).get(pkVal) as Record<string, unknown> | undefined;
+        const existing = lookup.get(...pks.map(k => row[k])) as Record<string, unknown> | undefined;
         if (!existing) {
           toInsert++;
         } else {
@@ -2962,108 +2966,80 @@ export class P2Service {
     };
   }
 
-  executeDataImport(jsonContent: string, mode: 'merge' | 'replace' = 'merge'): DataImportExecutionResult {
+  async executeDataImport(jsonContent: string, mode: 'merge' | 'replace' = 'merge'): Promise<DataImportExecutionResult> {
     const preview = this.previewDataImport(jsonContent);
-    if (!preview.valid) {
-      throw new Error(`Cannot import invalid package: ${preview.warnings.join(' ')}`);
-    }
-
+    if (!preview.valid || !preview.totalRecords) throw new Error('No supported work records to import.');
     const pkg = JSON.parse(jsonContent);
-
-    let preImportBackupPath: string | undefined;
-    if (this.storage) {
-      try {
-        const backupsDir = this.storage.getBackupsDir();
-        const nowIso = new Date().toISOString().replaceAll(':', '-').slice(0, 19);
-        const target = join(backupsDir, `pre-import-backup-${nowIso}.sqlite`);
-        void this.storage.createBackup(target).catch(() => {});
-        preImportBackupPath = target;
-      } catch (err) {
-        console.warn('[P2Service] Pre-import backup creation warning:', err);
-      }
-    }
-
+    if (!this.storage) throw new Error('A local backup is required before importing.');
+    const backup = await this.storage.createBackup();
+    if (!backup.isVerified || !this.storage.verifyBackup(backup.filePath).valid) throw new Error('The safety backup could not be verified. No changes were made.');
+    const preImportBackupPath = backup.filePath;
     let recordsInserted = 0;
     let recordsUpdated = 0;
     const tablesAffected: string[] = [];
 
     const importTx = this.db.transaction(() => {
-      this.db.pragma('foreign_keys = OFF');
-      try {
-        for (const [tableName, rows] of Object.entries(pkg.tables)) {
-          if (!Array.isArray(rows) || rows.length === 0) continue;
+      // A timer or routine may have started while the safety backup was being written.
+      const active = this.db.prepare(`
+        SELECT 1 FROM focus_sessions WHERE status IN ('running','paused')
+        UNION ALL SELECT 1 FROM break_sessions WHERE status IN ('running','paused')
+        UNION ALL SELECT 1 FROM routine_runs WHERE status IN ('running','paused') LIMIT 1
+      `).get();
+      if (active) throw new Error('Finish active work before importing records.');
+      for (const [tableName, rows] of Object.entries(pkg.tables)) {
+        if (!Array.isArray(rows) || rows.length === 0 || !canImportWork(tableName, rows)) continue;
+        if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(tableName)) continue;
+        if (mode === 'replace') this.db.prepare(`DELETE FROM ${tableName}`).run();
+        const colsInfo = this.db.pragma(`table_info(${tableName})`) as Array<{ name: string; pk: number }>;
+        const validCols = new Set(colsInfo.map(c => c.name));
+        const pks = colsInfo.filter(c => c.pk > 0).map(c => c.name);
+        const keyColumns = pks.length ? pks : ['id'];
+        const lookup = this.db.prepare(`SELECT 1 FROM ${tableName} WHERE ${keyColumns.map(k => k + ' = ?').join(' AND ')}`);
 
-          const tableExists = this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(tableName);
-          if (!tableExists) continue;
+        let tableTouched = false;
 
-          if (mode === 'replace') {
-            if (tableName === 'p2_calendar_connections') {
-              // Retain local calendar connections
-            } else if (tableName === 'p2_config') {
-              this.db.prepare("DELETE FROM p2_config WHERE key NOT IN ('browser_pairing_token', 'active_customization_id')").run();
-            } else {
-              this.db.prepare(`DELETE FROM ${tableName}`).run();
+        for (const row of rows) {
+          if (!row || typeof row !== 'object') continue;
+          const filteredRow: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(row)) {
+            if (validCols.has(k)) {
+              filteredRow[k] = v;
             }
           }
 
-          const colsInfo = this.db.pragma(`table_info(${tableName})`) as Array<{ name: string; pk: number }>;
-          const validCols = new Set(colsInfo.map(c => c.name));
-          const pks = colsInfo.filter(c => c.pk > 0).map(c => c.name);
-          const pkCol = pks[0] || 'id';
+          const colNames = Object.keys(filteredRow);
+          if (colNames.length === 0) continue;
 
-          let tableTouched = false;
+          const placeholders = colNames.map(() => '?').join(', ');
+          const values = colNames.map(k => filteredRow[k]);
 
-          for (const row of rows) {
-            if (!row || typeof row !== 'object') continue;
-            const filteredRow: Record<string, unknown> = {};
-            for (const [k, v] of Object.entries(row)) {
-              if (validCols.has(k)) {
-                if (tableName === 'p2_calendar_connections' && (k === 'encrypted_access_token' || k === 'encrypted_refresh_token') && !v) {
-                  continue;
-                }
-                filteredRow[k] = v;
-              }
-            }
+          const exists = Boolean(lookup.get(...keyColumns.map(k => filteredRow[k])));
 
-            const colNames = Object.keys(filteredRow);
-            if (colNames.length === 0) continue;
+          const updateClauses = colNames
+            .filter(c => !pks.includes(c))
+            .map(c => `${c} = excluded.${c}`)
+            .join(', ');
 
-            const placeholders = colNames.map(() => '?').join(', ');
-            const values = colNames.map(k => filteredRow[k]);
-
-            const pkVal = (filteredRow as Record<string, unknown>)[pkCol];
-            const exists = pkVal !== undefined && pkVal !== null
-              ? Boolean(this.db.prepare(`SELECT 1 FROM ${tableName} WHERE ${pkCol} = ?`).get(pkVal))
-              : false;
-
-            const updateClauses = colNames
-              .filter(c => c !== pkCol)
-              .map(c => `${c} = excluded.${c}`)
-              .join(', ');
-
-            if (updateClauses.length > 0 && pks.length > 0) {
-              const sql = `INSERT INTO ${tableName} (${colNames.join(', ')}) VALUES (${placeholders})
-                           ON CONFLICT(${pks.join(', ')}) DO UPDATE SET ${updateClauses}`;
-              this.db.prepare(sql).run(...values);
-            } else {
-              const sql = `INSERT OR REPLACE INTO ${tableName} (${colNames.join(', ')}) VALUES (${placeholders})`;
-              this.db.prepare(sql).run(...values);
-            }
-
-            if (exists) {
-              recordsUpdated++;
-            } else {
-              recordsInserted++;
-            }
-            tableTouched = true;
+          if (updateClauses.length > 0 && pks.length > 0) {
+            const sql = `INSERT INTO ${tableName} (${colNames.join(', ')}) VALUES (${placeholders})
+                         ON CONFLICT(${pks.join(', ')}) DO UPDATE SET ${updateClauses}`;
+            this.db.prepare(sql).run(...values);
+          } else {
+            const sql = `INSERT OR REPLACE INTO ${tableName} (${colNames.join(', ')}) VALUES (${placeholders})`;
+            this.db.prepare(sql).run(...values);
           }
 
-          if (tableTouched) {
-            tablesAffected.push(tableName);
+          if (exists) {
+            recordsUpdated++;
+          } else {
+            recordsInserted++;
           }
+          tableTouched = true;
         }
-      } finally {
-        this.db.pragma('foreign_keys = ON');
+
+        if (tableTouched) {
+          tablesAffected.push(tableName);
+        }
       }
     });
 

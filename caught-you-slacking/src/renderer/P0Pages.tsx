@@ -697,7 +697,7 @@ function ProjectEditor({ project, onCancel, onSave }: { project: ProjectRecord; 
 }
 
 export { default as OnboardingPage } from './OnboardingPage.js';
-export type { OnboardingCompletionOptions } from './OnboardingPage.js';
+export type { OnboardingCompletionOptions } from '../shared/types.js';
 
 export function ProfilePage() {
   const [profile, setProfile] = useState<UserProfile | null>(null);
@@ -879,7 +879,7 @@ export function ProfilePage() {
           className={`p1-day-btn ${subTab === 'adaptation' ? 'selected' : ''}`}
           onClick={() => setSubTab('adaptation')}
         >
-          🔍 Profile & Adaptation Centre (P1.8)
+          Profile & suggestions
         </button>
       </div>
 

@@ -1,4 +1,6 @@
 import { BrowserWindow, screen } from 'electron';
+import { spawn } from 'node:child_process';
+import { voicePath } from './voice.js';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { CompanionEvent, WorkspaceScoutMode, UserProfile, FocusSession, ScoutMood, ScoutPersonality, ScoutPosition } from '../../shared/types.js';
@@ -22,6 +24,37 @@ export class CompanionService {
     mood: 'happy'
   };
   private scale = 1;
+  private expanded = false;
+  private anchor?: { x: number; y: number };
+
+  owns(sender: number) { return this.window?.webContents.id === sender; }
+
+  private dimensions() {
+    return {
+      width: Math.round((this.expanded ? 370 : 134) * this.scale),
+      height: Math.round((this.expanded ? 476 : 144) * this.scale)
+    };
+  }
+
+  expand(expanded: boolean) {
+    const win = this.window;
+    if (!win || win.isDestroyed()) return;
+    const bounds = win.getBounds();
+    if (expanded && !this.expanded) this.anchor = { x: bounds.x, y: bounds.y };
+    const destination = !expanded && this.anchor ? this.anchor : bounds;
+    this.expanded = expanded;
+    if (!expanded) this.anchor = undefined;
+    const area = screen.getDisplayNearestPoint(destination).workArea;
+    const dimensions = this.dimensions();
+    const width = Math.min(area.width, dimensions.width);
+    const height = Math.min(area.height, dimensions.height);
+    win.setBounds({
+      x: Math.max(area.x, Math.min(destination.x, area.x + area.width - width)),
+      y: Math.max(area.y, Math.min(destination.y, area.y + area.height - height)),
+      width, height
+    });
+    win.webContents.setZoomFactor(this.scale);
+  }
   private mutedUntil = 0;
   private focusProvider?: () => FocusSession | null;
   private displayListenersAttached = false;
@@ -49,11 +82,10 @@ export class CompanionService {
 
     const primaryDisplay = screen.getPrimaryDisplay();
     const area = primaryDisplay ? primaryDisplay.workArea : { x: 0, y: 0, width: 1440, height: 900 };
-    const width = Math.round(340 * this.scale);
-    const height = Math.round(390 * this.scale);
-
+    this.expanded = false;
+    const { width, height } = this.dimensions();
     let startX = Math.max(area.x, area.x + area.width - width - 20);
-    let startY = Math.max(area.y, area.y + 80);
+    let startY = Math.max(area.y, area.y + area.height - height - 30);
 
     // Retrieve persisted drag position
     try {
@@ -80,6 +112,7 @@ export class CompanionService {
       show: false,
       backgroundColor: '#00000000',
       webPreferences: {
+        session: BrowserWindow.getAllWindows()[0]?.webContents.session,
         preload: join(__dirname, '../preload/index.js'),
         contextIsolation: true,
         nodeIntegration: false,
@@ -88,12 +121,27 @@ export class CompanionService {
     });
 
     this.window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: false });
+    const win = this.window;
+    if (process.platform === 'win32') {
+      const presence = spawn(voicePath(), ['presence'], { windowsHide: true });
+      presence.on('error', () => { /* Optional if Windows speech components are absent. */ });
+      let hidden = false;
+      presence.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+        if (win.isDestroyed()) return;
+        hidden = chunk.trim().endsWith('hide');
+        if (hidden) win.hide();
+        else if (!win.webContents.isLoading()) win.showInactive();
+      });
+      win.on('show', () => { if (hidden) win.hide(); });
+      win.once('closed', () => presence.kill());
+    }
     this.window.on('closed', () => {
       this.window = null;
     });
 
     // Persist position when moved/dragged
     this.window.on('moved', () => {
+      if (this.expanded) return;
       if (!this.window || this.window.isDestroyed()) return;
       const [currentX = 0, currentY = 0] = this.window.getPosition();
       const currentDisplay = screen.getDisplayNearestPoint({ x: currentX, y: currentY });
@@ -123,13 +171,14 @@ export class CompanionService {
     this.window.once('ready-to-show', () => {
       if (this.window && !this.window.isDestroyed()) {
         this.window.webContents.send('companion:event', this.latestEvent);
-        this.window.show();
+        this.window.showInactive();
       }
     });
 
     this.window.webContents.on('render-process-gone', (_event, details) => {
       console.warn('[companion] Scout window process terminated:', details.reason);
       if (details.reason !== 'clean-exit') {
+        win.destroy();
         this.window = null;
         setTimeout(() => {
           try {
@@ -176,8 +225,7 @@ export class CompanionService {
       if (row?.value) savedPos = JSON.parse(row.value) as ScoutPosition;
     } catch {}
 
-    const width = Math.round(340 * this.scale);
-    const height = Math.round(390 * this.scale);
+    const { width, height } = this.dimensions();
     const allDisplays = typeof screen !== 'undefined' && screen.getAllDisplays ? screen.getAllDisplays() : [];
     const primaryId = typeof screen !== 'undefined' && screen.getPrimaryDisplay ? screen.getPrimaryDisplay().id : (allDisplays[0]?.id ?? 1);
 
@@ -198,8 +246,7 @@ export class CompanionService {
 
   restorePositionOnDisplayChange() {
     if (!this.window || this.window.isDestroyed()) return;
-    const width = Math.round(340 * this.scale);
-    const height = Math.round(390 * this.scale);
+    const { width, height } = this.dimensions();
     const [curX = 0, curY = 0] = this.window.getPosition();
     const displays = screen.getAllDisplays();
     const currentDisplay = screen.getDisplayNearestPoint({ x: curX, y: curY });
@@ -239,19 +286,7 @@ export class CompanionService {
   setScale(percent: number) {
     const next = Math.max(70, Math.min(160, Math.floor(percent))) / 100;
     this.scale = next;
-    if (this.window && !this.window.isDestroyed()) {
-      const area = screen.getPrimaryDisplay().workArea;
-      const width = Math.round(340 * next);
-      const height = Math.round(390 * next);
-      const [x = 0, y = 0] = this.window.getPosition();
-      this.window.setBounds({
-        x: Math.min(x, area.x + area.width - width),
-        y: Math.max(area.y, Math.min(y, area.y + area.height - height)),
-        width,
-        height
-      });
-      this.window.webContents.setZoomFactor(next);
-    }
+    this.expand(this.expanded);
   }
 
   setWorkspaceMode(mode: WorkspaceScoutMode) {

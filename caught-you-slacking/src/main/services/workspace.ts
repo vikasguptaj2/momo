@@ -1,15 +1,16 @@
 import { randomUUID } from 'node:crypto';
-import { spawn } from 'node:child_process';
-import { access, stat } from 'node:fs/promises';
-import { extname, isAbsolute } from 'node:path';
-import os from 'node:os';
+import { win32 } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import { z } from 'zod';
 import { shell } from 'electron';
+import { workspaceConfigSchema, workspaceAppGroupItemSchema } from '../../shared/validation.js';
+import type { WorkContext, WorkPreview } from '../../shared/work.js';
+import { workInput, prepareResources, validDocument, type LaunchPlan, type WorkInput } from './work_plan.js';
 import type {
   FocusSession,
   WorkspaceConfig,
   WorkspaceLaunchResult,
   WorkspacePreview,
-  WorkspacePreviewItem,
   WorkspaceStartResult,
   WorkspaceRunHistoryItem,
   WorkspacePreset,
@@ -31,11 +32,7 @@ import {
   restoreWorkspaceState,
   exportWorkspaceProfile,
   importWorkspaceProfile,
-  calculateWorkspaceAnalytics,
-  isValidUrl,
-  validateAndInterpolateVariables,
-  type AppLaunchSpec,
-  type VariableContext
+  calculateWorkspaceAnalytics
 } from '../engines/workspace_engine.js';
 import type { Storage } from '../database/storage.js';
 import type { FocusService } from './focus.js';
@@ -73,7 +70,27 @@ export const DEFAULT_WORKSPACE_CONFIG: WorkspaceConfig = {
   scoutMode: 'quiet'
 };
 
+type WorkSource = {
+  config: WorkspaceConfig;
+  apps: P2WorkspaceAppInput[];
+  taskId: string | null;
+  taskTitle: string;
+  projectName: string | null;
+  resuming: boolean;
+  nextStep: string | null;
+};
+
+type Review = {
+  input: WorkInput;
+  source: WorkSource;
+  plan: LaunchPlan;
+  runId: string;
+  expiresAt: number;
+};
+
 export class WorkspaceService {
+  private readonly reviews = new Map<string, Review>();
+  private readonly approvedFiles = new Set<string>();
   private readonly approvedExecutablePaths = new Set<string>();
   private readonly approvedFolderPaths = new Set<string>();
   private readonly activeAbortControllers = new Map<string, AbortController>();
@@ -89,11 +106,13 @@ export class WorkspaceService {
     this.ensureDefaultPreset();
     this.ensureStarterPresets();
     this.recoverInterruptedRuns();
+    this.storage.raw.exec('CREATE INDEX IF NOT EXISTS idx_breadcrumbs_session ON breadcrumbs(session_id, created_at)');
     for (const preset of this.listPresets(true)) {
       if (preset.idePath) this.approvedExecutablePaths.add(pathKey(preset.idePath));
       if (preset.terminalPath) this.approvedExecutablePaths.add(pathKey(preset.terminalPath));
       if (preset.projectPath) this.approvedFolderPaths.add(pathKey(preset.projectPath));
       if (preset.workingDirectory) this.approvedFolderPaths.add(pathKey(preset.workingDirectory));
+      if (preset.resourcePath) this.approvedFiles.add(pathKey(preset.resourcePath));
     }
   }
 
@@ -102,7 +121,7 @@ export class WorkspaceService {
     if (!row) return { ...DEFAULT_WORKSPACE_CONFIG, id };
     try {
       const parsed = JSON.parse(row.config_json) as Partial<WorkspaceConfig>;
-      return { ...DEFAULT_WORKSPACE_CONFIG, ...parsed, id, isArchived: Boolean(row.is_archived) };
+      return { ...workspaceConfigSchema.strip().parse({ ...DEFAULT_WORKSPACE_CONFIG, ...parsed, id }), isArchived: Boolean(row.is_archived) };
     } catch {
       return { ...DEFAULT_WORKSPACE_CONFIG, id };
     }
@@ -129,7 +148,12 @@ export class WorkspaceService {
 
   listRuns(limit = 20): WorkspaceRunHistoryItem[] {
     const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
-    const rows = this.storage.raw.prepare('SELECT id, preset_id, preset_name, task_title, focus_minutes, status, launch_results_json, started_at, completed_at, focus_session_id, config_snapshot_json FROM workspace_runs ORDER BY started_at DESC LIMIT ?').all(safeLimit) as Array<{
+    const rows = this.storage.raw.prepare(`
+      SELECT r.*, f.accumulated_seconds, f.status AS focus_status, f.planned_minutes
+      FROM workspace_runs r LEFT JOIN focus_sessions f ON f.id=r.focus_session_id
+      ORDER BY r.started_at DESC, r.rowid DESC LIMIT ?
+    `).all(safeLimit) as Array<{
+      accumulated_seconds: number | null; focus_status: FocusSession['status'] | null; planned_minutes: number | null;
       id: string; preset_id: string | null; preset_name: string; task_title: string; focus_minutes: number; status: WorkspaceRunHistoryItem['status']; launch_results_json: string; started_at: string; completed_at: string | null; focus_session_id: string | null; config_snapshot_json: string;
     }>;
     return rows.map(row => ({
@@ -137,7 +161,9 @@ export class WorkspaceService {
       presetId: row.preset_id,
       presetName: row.preset_name,
       taskTitle: row.task_title,
-      focusMinutes: row.focus_minutes,
+      focusMinutes: row.planned_minutes ?? row.focus_minutes,
+      actualSeconds: row.accumulated_seconds ?? undefined,
+      focusStatus: row.focus_status ?? undefined,
       status: row.status,
       launchResults: parseLaunchResults(row.launch_results_json),
       configSnapshot: parseConfigSnapshot(row.config_snapshot_json),
@@ -207,11 +233,7 @@ export class WorkspaceService {
       name: name.trim() || `${base.name} Profile`,
       baseWorkspaceId
     };
-    if (config.idePath) this.approvedExecutablePaths.add(pathKey(config.idePath));
-    if (config.terminalPath) this.approvedExecutablePaths.add(pathKey(config.terminalPath));
-    if (config.projectPath) this.approvedFolderPaths.add(pathKey(config.projectPath));
-    if (config.workingDirectory) this.approvedFolderPaths.add(pathKey(config.workingDirectory));
-    this.saveConfig(config);
+    this.saveConfig(workspaceConfigSchema.parse(config));
     return {
       ...config,
       id,
@@ -370,7 +392,9 @@ export class WorkspaceService {
     if (result.changes === 0) throw new Error('Workspace preset not found.');
   }
 
-  getWorkspaceApps(presetId: string): P2WorkspaceAppInput[] {
+  getWorkspaceApps(presetId: string, seen = new Set<string>()): P2WorkspaceAppInput[] {
+    if (seen.has(presetId) || seen.size > 20) throw new Error('Check this workspace’s parent profiles for a cycle.');
+    seen.add(presetId);
     const tableExists = this.storage.raw.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='p2_workspace_apps'").get();
     if (!tableExists) return [];
     const rows = this.storage.raw.prepare('SELECT * FROM p2_workspace_apps WHERE preset_id = ? ORDER BY launch_order, label').all(presetId) as Array<any>;
@@ -395,7 +419,7 @@ export class WorkspaceService {
     if (childApps.length === 0) {
       const preset = this.getConfig(presetId);
       if (preset.baseWorkspaceId) {
-        return this.getWorkspaceApps(preset.baseWorkspaceId);
+        return this.getWorkspaceApps(preset.baseWorkspaceId, seen);
       }
     }
     return childApps;
@@ -448,14 +472,22 @@ export class WorkspaceService {
 
   importPreset(rawPackage: unknown): WorkspacePreset & { pathsForReview?: string[]; secretsStrippedCount?: number } {
     const { preset, appRules, workspaceApps, websiteRules, pathsForReview, secretsStrippedCount } = importWorkspaceProfile(rawPackage);
-    const saved = this.saveConfig(preset);
+    // Foreign machine paths and command lines must never become approved launch targets.
+    const saved = this.saveConfig({
+      ...preset, baseWorkspaceId: null, projectId: null, routineId: null,
+      idePath: '', terminalPath: '', projectPath: '', workingDirectory: '', resourcePath: '',
+      envVars: {}, variables: {}, launchArgs: ''
+    });
     for (const r of appRules) {
       this.saveAppRule(saved.id!, r.appName, r.category);
     }
     const tableExists = this.storage.raw.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='p2_workspace_apps'").get();
     if (tableExists) {
       for (const app of workspaceApps) {
-        this.saveWorkspaceApp({ ...app, presetId: saved.id! });
+        this.saveWorkspaceApp({
+          ...app, presetId: saved.id!, enabled: false, executablePath: '', arguments: [],
+          workingDirectory: '', healthCheck: 'process_spawn', healthCheckTarget: ''
+        });
       }
     }
     return {
@@ -477,16 +509,21 @@ export class WorkspaceService {
 
   async captureRunStateSnapshot(runId: string, displays?: WorkspaceDisplayLayout[]): Promise<WorkspaceStateSnapshot> {
     const row = this.storage.raw.prepare('SELECT preset_id, config_snapshot_json FROM workspace_runs WHERE id = ?').get(runId) as { preset_id: string | null; config_snapshot_json: string } | undefined;
-    const preset = row ? (parseConfigSnapshot(row.config_snapshot_json) ?? DEFAULT_WORKSPACE_CONFIG) : DEFAULT_WORKSPACE_CONFIG;
-    const apps = row?.preset_id ? this.getWorkspaceApps(row.preset_id) : [];
-    return captureWorkspaceStateSnapshot(runId, preset, apps, displays);
+    const preset = row && parseConfigSnapshot(row.config_snapshot_json);
+    if (!row || !preset) throw new Error('No saved resources are available for this session.');
+    const snapshot = captureWorkspaceStateSnapshot(runId, preset, [], displays);
+    const saved = JSON.parse(row.config_snapshot_json) as { appSnapshot?: WorkspaceStateSnapshot['apps'] };
+    if (saved.appSnapshot) snapshot.apps = saved.appSnapshot;
+    return snapshot;
   }
 
   async restoreRunState(
     request: WorkspaceRestoreRequest,
     options?: { spawner?: (executable: string, args: string[], spawnOptions: any) => Promise<{ pid?: number; exitCode?: number }> }
   ): Promise<WorkspaceRestoreResult> {
-    return restoreWorkspaceState(request, options);
+    const snapshot = await this.captureRunStateSnapshot(request.snapshot.runId);
+    if (!isDeepStrictEqual(snapshot.apps, request.snapshot.apps)) throw new Error('The saved applications do not match this request.');
+    return restoreWorkspaceState({ ...request, snapshot }, options);
   }
 
   getAnalytics(days = 30): WorkspaceAnalyticsSummary {
@@ -496,12 +533,9 @@ export class WorkspaceService {
 
   cancelRun(runId: string): boolean {
     const active = this.activeAbortControllers.get(runId);
-    if (active) {
-      active.abort();
-      this.activeAbortControllers.delete(runId);
-    }
-    const res = this.storage.raw.prepare("UPDATE workspace_runs SET status = 'cancelled', completed_at = ? WHERE id = ? AND status IN ('preparing', 'running')").run(new Date().toISOString(), runId);
-    return res.changes > 0;
+    if (!active) return false;
+    active.abort();
+    return true;
   }
 
   saveAppRule(presetId: string, appName: string, category: 'productive' | 'distracting' | 'unclassified') {
@@ -521,6 +555,12 @@ export class WorkspaceService {
     this.storage.raw.prepare('DELETE FROM workspace_app_rules WHERE preset_id=? AND app_name=?').run(presetId, appName.trim().toLowerCase().replace(/\.exe$/i, '') + '.exe');
   }
 
+  isApprovedApplication(input: P2WorkspaceAppInput): boolean {
+    const file = pathKey(input.executablePath);
+    return this.approvedExecutablePaths.has(file) || this.getWorkspaceApps(input.presetId).some(app =>
+      app.id === input.id && pathKey(app.executablePath) === file);
+  }
+
   approveExecutableSelection(path: string) {
     this.approvedExecutablePaths.add(pathKey(path));
   }
@@ -529,10 +569,19 @@ export class WorkspaceService {
     this.approvedFolderPaths.add(pathKey(path));
   }
 
+  approveFileSelection(path: string) {
+    if (!validDocument(path)) throw new Error('Choose a supported document or image.');
+    this.approvedFiles.add(pathKey(path));
+  }
+
   saveConfig(input: WorkspaceConfig): WorkspaceConfig {
     const config = normalizeConfig(input);
     const presetId = config.id || PRESET_ID;
     const current = this.getConfig(presetId);
+    if (config.resourcePath && (!validDocument(config.resourcePath) || !this.approvedFiles.has(pathKey(config.resourcePath)))) {
+      throw new Error('Choose a document using the file picker.');
+    }
+    if (config.baseWorkspaceId === presetId) throw new Error('A workspace cannot be its own parent.');
     if (config.idePath && pathKey(config.idePath) !== pathKey(current.idePath) && !this.approvedExecutablePaths.has(pathKey(config.idePath))) {
       throw new Error('Choose the editor executable using the Browse button before saving this workspace.');
     }
@@ -552,277 +601,213 @@ export class WorkspaceService {
     return config;
   }
 
-  async preview(input: WorkspaceConfig): Promise<WorkspacePreview> {
-    const presetId = input.id || PRESET_ID;
-    const effective = this.getEffectiveConfig(presetId);
-    const config = normalizeConfig({ ...effective, ...input });
-    const apps = this.getWorkspaceApps(presetId);
-    const depReport = await checkWorkspaceDependencies(config, apps);
 
-    const [ideExists, projectExists, terminalExists, workingDirExists] = await Promise.all([
-      isFile(config.idePath),
-      isDirectory(config.projectPath),
-      config.terminalPath ? isFile(config.terminalPath) : Promise.resolve(false),
-      config.workingDirectory ? isDirectory(config.workingDirectory) : Promise.resolve(true)
-    ]);
+  latestWork(runId?: unknown): WorkContext | null {
+    const id = z.string().uuid().optional().parse(runId);
+    const row = this.storage.raw.prepare(`
+      SELECT r.id AS runId, r.preset_id AS presetId, r.preset_name AS presetName,
+        f.id AS sessionId, f.task_id AS taskId, f.task_title AS taskTitle, f.status,
+        f.accumulated_seconds AS actualSeconds, t.project_id AS projectId,
+        r.config_snapshot_json AS snapshot,
+        COALESCE(NULLIF(ref.next_action, ''), (
+          SELECT text FROM breadcrumbs WHERE session_id=f.id
+          ORDER BY created_at DESC, rowid DESC LIMIT 1
+        )) AS nextStep
+      FROM workspace_runs r
+      JOIN focus_sessions f ON f.id=r.focus_session_id AND f.workspace_run_id=r.id
+      JOIN workspace_presets p ON p.id=r.preset_id
+      LEFT JOIN tasks t ON t.id=f.task_id
+      LEFT JOIN session_reflections ref ON ref.session_id=f.id
+      WHERE ${id ? 'r.id=?' : `f.status IN ('running','paused') OR (
+        p.is_archived=0 AND (
+          (t.is_archived=0 AND t.status NOT IN ('completed','cancelled') AND t.completed_at IS NULL)
+          OR (f.task_id IS NULL AND (f.status='cancelled' OR COALESCE(ref.outcome,'') != 'completed'))
+        )
+      )`}
+      ORDER BY r.started_at DESC, r.rowid DESC LIMIT 1
+    `).get(...(id ? [id] : [])) as WorkContext & { snapshot: string } | undefined;
+    if (!row) return null;
+    const { snapshot, ...context } = row;
+    const original = parseConfigSnapshot(snapshot);
+    if (!context.taskId) context.projectId = original?.projectId ?? null;
+    if (original && Number.isInteger(original.breakMinutes) && original.breakMinutes >= 1 && original.breakMinutes <= 60) {
+      context.breakMinutes = original.breakMinutes;
+    }
+    const current = context.status === 'running' && this.focus.current();
+    if (current && current.id === context.sessionId) context.actualSeconds = this.focus.getRunningElapsedSeconds(current);
+    return context;
+  }
+
+  private resolveWork(input: WorkInput): WorkSource {
+    const { presetId } = input;
+    const preset = this.storage.raw.prepare('SELECT is_archived FROM workspace_presets WHERE id=?').get(presetId) as { is_archived: number } | undefined;
+    if (!preset || preset.is_archived) throw new Error('Choose an available workspace.');
+    const previous = input.runId ? this.latestWork(input.runId) : null;
+    if (input.runId && (!previous || previous.presetId !== presetId || (input.taskId && input.taskId !== previous.taskId))) {
+      throw new Error('This session does not match the selected workspace or task. Review your selection.');
+    }
+    const resuming = previous?.status === 'paused';
+    const config = normalizeConfig(this.getEffectiveConfig(presetId));
+    const apps = this.getWorkspaceApps(presetId).filter(a => a.enabled !== false).map(a => workspaceAppGroupItemSchema.parse(a));
+    const taskId = previous?.taskId ?? input.taskId ?? null;
+    let taskTitle = previous?.taskTitle ?? config.intentionTemplate;
+    let nextStep = previous?.nextStep ?? null;
+    if (taskId) {
+      const task = this.storage.raw.prepare(`SELECT title, project_id FROM tasks
+        WHERE id=? AND is_archived=0 AND completed_at IS NULL AND status NOT IN ('completed','cancelled')`)
+        .get(taskId) as { title: string; project_id: string | null } | undefined;
+      if (!task) throw new Error('Choose an unfinished task that is still available.');
+      if (config.projectId && config.projectId !== task.project_id) throw new Error('The task belongs to a different project. Review the project selection.');
+      config.projectId = task.project_id;
+      if (!resuming) taskTitle = task.title;
+      if (!nextStep) {
+        const crumb = this.storage.raw.prepare('SELECT text FROM breadcrumbs WHERE task_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1')
+          .get(taskId) as { text: string } | undefined;
+        nextStep = crumb?.text ?? null;
+      }
+    }
+    const project = config.projectId && this.storage.raw.prepare("SELECT name FROM projects WHERE id=? AND status NOT IN ('archived','completed')")
+      .get(config.projectId) as { name: string } | undefined;
+    if (config.projectId && !project) throw new Error('Choose an available project.');
+    return { config, apps, taskId, taskTitle, nextStep, projectName: project ? project.name : null, resuming };
+  }
+
+  private describeLaunch(config: WorkspaceConfig, plan: LaunchPlan, resumeId?: string): WorkspacePreview {
     const activeSession = this.focus.current();
-    const activeBreak = this.breaks?.current() ?? null;
-    const items: WorkspacePreviewItem[] = [
-      {
-        id: 'ide',
-        label: primaryAppLabel(config.kind),
-        detail: config.idePath || 'Choose the primary application executable',
-        required: true,
-        status: ideExists ? 'ready' : 'missing',
-        message: ideExists ? 'Application path verified' : 'Select a valid .exe file'
-      },
-      {
-        id: 'project',
-        label: 'Project folder',
-        detail: config.projectPath || 'Choose the folder to open',
-        required: true,
-        status: projectExists ? 'ready' : 'missing',
-        message: projectExists ? 'Folder is available' : 'Select an existing project folder'
-      },
-      {
-        id: 'terminal',
-        label: 'Terminal',
-        detail: config.terminalPath || 'Not configured — optional',
-        required: false,
-        status: !config.terminalPath ? 'not-configured' : terminalExists ? 'ready' : 'missing',
-        message: !config.terminalPath ? 'You can add a terminal later' : terminalExists ? 'Application path verified' : 'The optional terminal path is unavailable'
-      },
-      {
-        id: 'docs',
-        label: 'Documentation',
-        detail: config.docsUrl || 'Not configured — optional',
-        required: false,
-        status: !config.docsUrl ? 'not-configured' : isHttpsUrl(config.docsUrl) ? 'ready' : 'missing',
-        message: !config.docsUrl ? 'No documentation URL will be opened' : isHttpsUrl(config.docsUrl) ? 'HTTPS link ready to open' : 'Use a valid HTTPS URL'
+    const activeBreak = this.breaks?.current();
+    const blockingIssues = [...plan.blockingIssues];
+    if (resumeId) {
+      if (activeSession?.status !== 'paused' || activeSession.workspaceRunId !== resumeId) {
+        blockingIssues.push('The paused session has changed. Check your current session.');
       }
-    ];
-
-    if (config.workingDirectory) {
-      items.push({
-        id: 'workingDirectory',
-        label: 'Working directory',
-        detail: config.workingDirectory,
-        required: false,
-        status: workingDirExists ? 'ready' : 'missing',
-        message: workingDirExists ? 'Working directory folder verified' : 'The optional working directory does not exist'
-      });
-    }
-
-    const blockingIssues: string[] = [];
-    if (process.platform !== 'win32') blockingIssues.push('Workspace launching is available on Windows only.');
-    if (!ideExists) blockingIssues.push(`Choose a valid ${primaryAppLabel(config.kind)} executable.`);
-    if (!projectExists) blockingIssues.push('Choose an existing project folder.');
-    if (config.workingDirectory && !workingDirExists) blockingIssues.push('Choose an existing working directory folder or clear the field.');
-    if (config.docsUrl && !isHttpsUrl(config.docsUrl)) blockingIssues.push('Use a valid HTTPS documentation URL or clear the optional field.');
-    if (activeSession) blockingIssues.push('Finish or cancel your current focus session before starting a workspace.');
+    } else if (activeSession) blockingIssues.push('Finish or cancel your current focus session before starting a workspace.');
     if (activeBreak) blockingIssues.push('Finish or cancel your active break before starting a workspace.');
-
-    // Incorporate any missing required app group items from dependency preflight
-    for (const dep of depReport.items) {
-      if (dep.required && dep.status === 'missing' && !blockingIssues.some(b => b.includes(dep.target))) {
-        blockingIssues.push(dep.message);
-      }
-    }
-
+    if (this.activeAbortControllers.size) blockingIssues.push('A workspace is already opening.');
     return {
-      ready: blockingIssues.length === 0 && depReport.ready,
+      ready: !blockingIssues.length,
       hasActiveSession: Boolean(activeSession),
       hasActiveBreak: Boolean(activeBreak),
       trackingEnabled: this.settings.get().trackingEnabled,
-      focusMinutes: config.focusMinutes,
+      focusMinutes: resumeId && activeSession ? activeSession.plannedMinutes : config.focusMinutes,
       intention: config.intentionTemplate,
       scoutMode: config.scoutMode,
-      items,
+      items: plan.items,
       blockingIssues
     };
   }
 
-  async start(input: WorkspaceConfig, options?: { signal?: AbortSignal }): Promise<WorkspaceStartResult> {
-    const config = this.saveConfig(input);
-    const presetId = config.id || PRESET_ID;
-    const apps = this.getWorkspaceApps(presetId);
-    const depReport = await checkWorkspaceDependencies(config, apps);
-    const runId = randomUUID();
-    const now = new Date().toISOString();
+  async preview(input: WorkspaceConfig): Promise<WorkspacePreview> {
+    const config = normalizeConfig(input);
+    const plan = await prepareResources(config, this.getWorkspaceApps(config.id || PRESET_ID));
+    return this.describeLaunch(config, plan);
+  }
 
-    if (!depReport.ready) {
-      return {
-        started: false,
-        runId,
-        focusSession: null,
-        launchResults: depReport.items.filter(i => i.status === 'missing').map(i => ({
-          id: (i.id === 'ide' || i.id === 'project' || i.id === 'terminal' || i.id === 'docs' || i.id === 'workingDirectory') ? i.id : 'ide',
-          label: i.label,
-          status: 'failed',
-          message: i.message
-        })),
-        message: depReport.blockingIssues.join(' ') || 'Workspace dependencies are missing.'
-      };
+  async prepareWork(raw: unknown): Promise<WorkPreview> {
+    const input = workInput.parse(raw);
+    const source = this.resolveWork(input);
+    const { config, apps, resuming, taskTitle, projectName, nextStep } = source;
+    const plan = await prepareResources(config, apps);
+    const runId = resuming ? input.runId! : randomUUID();
+    const preview = this.describeLaunch(config, plan, resuming ? runId : undefined);
+    const token = preview.ready ? randomUUID() : null;
+    if (token) {
+      for (const [id, review] of this.reviews) {
+        if (review.expiresAt <= Date.now() || this.reviews.size >= 6) this.reviews.delete(id);
+      }
+      this.reviews.set(token, { input, source, plan, runId, expiresAt: Date.now() + 300_000 });
     }
+    return { ...preview, intention: taskTitle, runId, token, resuming, projectName, nextStep };
+  }
 
-    const abortController = new AbortController();
-    this.activeAbortControllers.set(runId, abortController);
-    if (options?.signal) {
-      options.signal.addEventListener('abort', () => abortController.abort(), { once: true });
-    }
-
-    this.storage.raw.prepare(`INSERT INTO workspace_runs
-      (id, preset_id, preset_name, task_title, focus_minutes, status, launch_results_json, started_at, completed_at, focus_session_id, config_snapshot_json)
-      VALUES (?, ?, ?, ?, ?, 'preparing', '[]', ?, NULL, NULL, ?)`)
-      .run(runId, presetId, config.name, config.intentionTemplate, config.focusMinutes, now, JSON.stringify(config));
-
-    const effective = this.getEffectiveConfig(presetId);
-    const varContext: VariableContext = {
-      projectDir: effective.projectPath,
-      date: new Date().toISOString().slice(0, 10),
-      time: new Date().toTimeString().slice(0, 5),
-      workspaceName: effective.name,
-      userHome: os.homedir(),
-      workingDirectory: effective.workingDirectory || effective.projectPath,
-      customVariables: effective.variables
+  async confirmWork(raw: unknown): Promise<WorkspaceStartResult & { presetId: string; resuming: boolean }> {
+    const token = z.string().uuid().parse(raw);
+    const review = this.reviews.get(token);
+    this.reviews.delete(token);
+    if (!review || review.expiresAt <= Date.now()) throw new Error('Review the launch again before starting.');
+    const { input, source, plan, runId } = review;
+    const { config, taskTitle, taskId, resuming } = source;
+    const { presetId } = input;
+    const check = this.describeLaunch(config, plan, resuming ? runId : undefined);
+    if (!check.ready) throw new Error(check.blockingIssues.join(' '));
+    const ensureUnchanged = () => {
+      if (!isDeepStrictEqual(source, this.resolveWork(input))) throw new Error('Your work changed. Review the launch again.');
     };
+    ensureUnchanged();
 
-    const resolvedProjectPath = validateAndInterpolateVariables(effective.projectPath, varContext);
-    const rawCwd = effective.workingDirectory || effective.projectPath;
-    const cwd = validateAndInterpolateVariables(rawCwd, varContext);
-    const customArgs = parseLaunchArgs(effective.launchArgs).map(arg => validateAndInterpolateVariables(arg, varContext));
-    const ideArgs = [...customArgs, resolvedProjectPath];
-
-    const specs: AppLaunchSpec[] = [
-      {
-        id: 'ide',
-        label: primaryAppLabel(effective.kind),
-        executablePath: effective.idePath,
-        arguments: ideArgs,
-        workingDirectory: cwd,
-        env: effective.envVars,
-        launchOrder: 0,
-        delaySeconds: 0,
-        required: true,
-        healthCheck: 'process_spawn'
-      }
-    ];
-
-    for (const app of apps) {
-      if (app.enabled === false) continue;
-      const appArgs = (app.arguments ?? []).map(arg => validateAndInterpolateVariables(arg, varContext));
-      const appCwd = app.workingDirectory ? validateAndInterpolateVariables(app.workingDirectory, varContext) : cwd;
-      const appTarget = app.healthCheckTarget ? validateAndInterpolateVariables(app.healthCheckTarget, varContext) : undefined;
-
-      specs.push({
-        id: app.id ?? `app-${randomUUID()}`,
-        label: app.label,
-        executablePath: app.executablePath,
-        arguments: appArgs,
-        workingDirectory: appCwd,
-        env: effective.envVars,
-        launchOrder: app.launchOrder ?? 1,
-        delaySeconds: app.delaySeconds ?? 0,
-        required: Boolean(app.required),
-        healthCheck: app.healthCheck ?? 'process_spawn',
-        healthCheckTarget: appTarget,
-        targetDisplayIndex: app.targetDisplayIndex,
-        dependsOn: app.dependsOn,
-        waitForProcessTimeoutSeconds: app.waitForProcessTimeoutSeconds
-      });
-    }
-
-    if (effective.terminalPath) {
-      specs.push({
-        id: 'terminal',
-        label: 'Terminal',
-        executablePath: effective.terminalPath,
-        arguments: [],
-        workingDirectory: cwd,
-        env: effective.envVars,
-        launchOrder: 98,
-        delaySeconds: 0,
-        required: false,
-        healthCheck: 'process_spawn'
-      });
-    }
-
-    const { results, hasRequiredFailure } = await orchestrateWorkspaceLaunch(specs, { signal: abortController.signal });
-
-    const launchResults: WorkspaceLaunchResult[] = results.map(r => ({
-      id: (r.id === 'ide' || r.id === 'project' || r.id === 'terminal' || r.id === 'docs' || r.id === 'workingDirectory') ? r.id : 'ide',
-      label: r.label,
-      status: (r.status === 'launched' ? 'launched' : r.status === 'failed' ? 'failed' : 'skipped') as WorkspaceLaunchResult['status'],
-      message: r.message
-    }));
-
-    if (hasRequiredFailure || abortController.signal.aborted) {
-      const finalStatus = abortController.signal.aborted ? 'cancelled' : 'failed';
-      this.finishRun(runId, finalStatus, launchResults);
-      this.activeAbortControllers.delete(runId);
-      return {
-        started: false,
-        runId,
-        focusSession: null,
-        launchResults,
-        message: abortController.signal.aborted
-          ? 'Workspace launch cancelled by user.'
-          : 'A required application could not be launched. Your focus session was not started.'
-      };
-    }
-
-    if (config.docsUrl && !isHttpsUrl(config.docsUrl)) {
-      launchResults.push({ id: 'docs', label: 'Documentation', status: 'failed', message: 'Skipped because documentation links must use HTTPS.' });
-    } else if (config.docsUrl) {
-      try {
-        await shell.openExternal(config.docsUrl);
-        launchResults.push({ id: 'docs', label: 'Documentation', status: 'launched', message: 'Documentation opened in the default browser.' });
-      } catch (error) {
-        launchResults.push({ id: 'docs', label: 'Documentation', status: 'failed', message: errorMessage(error, 'Could not open documentation.') });
-      }
-    } else {
-      launchResults.push({ id: 'docs', label: 'Documentation', status: 'skipped', message: 'Not configured.' });
-    }
-
-    if (config.browserShortcuts?.length) {
-      for (const sc of config.browserShortcuts) {
-        if (isValidUrl(sc.url)) {
-          try {
-            await shell.openExternal(sc.url);
-          } catch {}
-        }
-      }
-    }
-
-    const taskId = randomUUID();
-    const taskTitle = config.intentionTemplate.trim();
-    this.companion.setWorkspaceMode(config.scoutMode);
-    this.storage.raw.prepare('INSERT INTO tasks (id, title, project_id, created_at, completed_at) VALUES (?, ?, ?, ?, NULL)').run(taskId, taskTitle, config.projectId ?? null, new Date().toISOString());
+    const release = this.focus.reserveForWorkspace(runId);
+    const controller = new AbortController();
+    this.activeAbortControllers.set(runId, controller);
+    const launchResults: WorkspaceLaunchResult[] = [];
     let focusSession: FocusSession;
     try {
-      focusSession = this.focus.start({ taskId, taskTitle, plannedMinutes: config.focusMinutes, workspaceRunId: runId });
+      if (!resuming) {
+        // Keep the actual checked arguments for historical restores, independent of future edits.
+        const appSnapshot = plan.specs.map(s => ({
+          appId: s.id, label: s.label, executablePath: s.executablePath, processName: win32.basename(s.executablePath),
+          arguments: s.arguments, workingDirectory: s.workingDirectory, required: s.required,
+          targetDisplayIndex: s.targetDisplayIndex ?? 0
+        }));
+        const snapshot = JSON.stringify({ ...config, envVars: undefined, variables: undefined, appSnapshot });
+        this.storage.raw.prepare(`INSERT INTO workspace_runs
+          (id, preset_id, preset_name, task_title, focus_minutes, status, launch_results_json, started_at, config_snapshot_json)
+          VALUES (?, ?, ?, ?, ?, 'preparing', '[]', ?, ?)`)
+          .run(runId, presetId, config.name, taskTitle, config.focusMinutes, new Date().toISOString(), snapshot);
+      }
+      const { signal } = controller;
+      const skip = new Set(plan.items.filter(i => i.status === 'missing').map(i => i.id));
+      for (const item of plan.items.filter(i => skip.has(i.id))) {
+        launchResults.push({ id: item.id, label: item.label, status: 'failed', message: item.message || 'Unavailable.' });
+      }
+      const specs = plan.specs.filter(s => !skip.has(s.id));
+      const launched = await orchestrateWorkspaceLaunch(specs, { signal });
+      for (const { id, label, status, message } of launched.results) {
+        launchResults.push({ id, label, status: status === 'cancelled' ? 'skipped' : status, message });
+      }
+      if (launched.hasRequiredFailure) throw new Error('A required application could not open.');
+      for (const { id, label, type, target } of plan.resources) {
+        signal.throwIfAborted();
+        try {
+          if (type === 'link') await shell.openExternal(target);
+          else {
+            const error = await shell.openPath(target);
+            if (error) throw new Error(error);
+          }
+          launchResults.push({ id, label, status: 'launched', message: 'Opened.' });
+        } catch (error) {
+          launchResults.push({ id, label, status: 'failed', message: errorMessage(error, 'Could not open this resource.') });
+          throw new Error('Check the resource and try again.');
+        }
+      }
+      signal.throwIfAborted();
+      ensureUnchanged();
+      focusSession = this.storage.raw.transaction(() => {
+        if (resuming) return this.focus.resume(runId);
+        const session = this.focus.start({ taskId, taskTitle, plannedMinutes: config.focusMinutes, workspaceRunId: runId });
+        this.finishRun(runId, 'running', launchResults, session.id);
+        return session;
+      })();
     } catch (error) {
-      this.storage.raw.prepare('DELETE FROM tasks WHERE id = ?').run(taskId);
-      this.companion.clearWorkspaceMode();
-      this.finishRun(runId, 'failed', launchResults);
+      const cancelled = controller.signal.aborted;
+      if (!resuming) this.finishRun(runId, cancelled ? 'cancelled' : 'failed', launchResults);
+      return {
+        started: false, runId, presetId, resuming, focusSession: null, launchResults,
+        message: cancelled ? 'Launch cancelled.' : errorMessage(error, 'Your workspace could not open.')
+      };
+    } finally {
+      release();
       this.activeAbortControllers.delete(runId);
-      return { started: false, runId, focusSession: null, launchResults, message: errorMessage(error, 'Applications opened, but the focus session could not start.') };
     }
-
-    this.finishRun(runId, 'running', launchResults, focusSession.id);
-    this.activeAbortControllers.delete(runId);
-
+    this.companion.setWorkspaceMode(config.scoutMode);
     if (this.settings.get().showCompanion) {
       this.companion.open();
-      this.companion.emit('welcome', `${config.name} is ready. I'll stay nearby while you work on ${taskTitle}.`);
+      this.companion.emit('welcome', `${config.name} is ready. I’ll stay nearby while you work on ${taskTitle}.`);
     }
-
-    const partialCount = results.filter(r => r.status === 'failed' && !r.required).length;
-    const readyMessage = partialCount > 0
-      ? `Your ${config.name.toLowerCase()} is ready with ${partialCount} optional application warning(s). Scout is with you.`
-      : `Your ${config.name.toLowerCase()} is ready. Scout is with you.`;
-
-    return { started: true, runId, focusSession, launchResults, message: readyMessage };
+    return {
+      started: true, runId, presetId, resuming, focusSession, launchResults,
+      message: launchResults.some(r => r.status !== 'launched')
+        ? 'Your timer is running. Review the optional resources that could not open.'
+        : resuming ? 'Your timer has resumed.' : 'Your focus session has started.'
+    };
   }
 
   private ensureStarterPresets() {
@@ -881,22 +866,12 @@ export class WorkspaceService {
   }
 }
 
-function primaryAppLabel(kind?: WorkspaceConfig['kind']): string {
-  switch (kind) {
-    case 'study': return 'Study application';
-    case 'writing': return 'Writing application';
-    case 'design': return 'Design application';
-    case 'deep-work': return 'Primary application';
-    case 'freelance': return 'Work application';
-    default: return 'Primary application';
-  }
-}
-
 function pathKey(value: string): string {
   return value.trim().replaceAll('/', '\\').toLowerCase();
 }
 
-function normalizeConfig(input: WorkspaceConfig): WorkspaceConfig {
+function normalizeConfig(raw: WorkspaceConfig): WorkspaceConfig {
+  const input = workspaceConfigSchema.strip().parse(raw);
   return {
     ...input,
     projectId: input.projectId ?? null,
@@ -904,58 +879,12 @@ function normalizeConfig(input: WorkspaceConfig): WorkspaceConfig {
     intentionTemplate: input.intentionTemplate.trim(),
     idePath: input.idePath.trim(),
     projectPath: input.projectPath.trim(),
+    resourcePath: (input.resourcePath ?? '').trim(),
     terminalPath: input.terminalPath.trim(),
     docsUrl: input.docsUrl.trim(),
     launchArgs: (input.launchArgs ?? '').trim(),
     workingDirectory: (input.workingDirectory ?? '').trim()
   };
-}
-
-function parseLaunchArgs(argsString?: string): string[] {
-  if (!argsString || !argsString.trim()) return [];
-  const matches = argsString.trim().match(/"[^"]*"|'[^']*'|\S+/g);
-  if (!matches) return [];
-  return matches.map(arg => arg.replace(/^["']|["']$/g, ''));
-}
-
-async function isFile(path: string): Promise<boolean> {
-  if (!path || !isAbsolute(path)) return false;
-  try {
-    await access(path);
-    return (await stat(path)).isFile() && extname(path).toLowerCase() === '.exe';
-  } catch {
-    return false;
-  }
-}
-
-async function isDirectory(path: string): Promise<boolean> {
-  if (!path || !isAbsolute(path)) return false;
-  try {
-    await access(path);
-    return (await stat(path)).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-function isHttpsUrl(value: string): boolean {
-  try {
-    const url = new URL(value);
-    return url.protocol === 'https:' && Boolean(url.hostname);
-  } catch {
-    return false;
-  }
-}
-
-function launchExecutable(executablePath: string, args: string[], cwd: string, hideWindow = true): Promise<void> {
-  if (process.platform !== 'win32') return Promise.reject(new Error('Windows application launching is supported only on Windows.'));
-  if (!isAbsolute(executablePath) || !isAbsolute(cwd)) return Promise.reject(new Error('Application and working directory paths must be absolute.'));
-  if (extname(executablePath).toLowerCase() !== '.exe') return Promise.reject(new Error('Choose a Windows .exe application.'));
-  return new Promise((resolve, reject) => {
-    const child = spawn(executablePath, args, { cwd, shell: false, windowsHide: hideWindow, detached: true, stdio: 'ignore' });
-    child.once('error', reject);
-    child.once('spawn', () => { child.unref(); resolve(); });
-  });
 }
 
 function errorMessage(error: unknown, fallback: string): string {
@@ -967,7 +896,7 @@ function parseLaunchResults(value: string): WorkspaceLaunchResult[] {
     const parsed = JSON.parse(value) as unknown;
     if (!Array.isArray(parsed)) return [];
     return parsed.filter((item): item is WorkspaceLaunchResult => Boolean(item) && typeof item === 'object'
-      && ['ide', 'project', 'terminal', 'docs', 'workingDirectory'].includes(String((item as { id?: unknown }).id))
+      && typeof (item as { id?: unknown }).id === 'string'
       && typeof (item as { label?: unknown }).label === 'string'
       && ['launched', 'failed', 'skipped'].includes(String((item as { status?: unknown }).status))
       && typeof (item as { message?: unknown }).message === 'string');
@@ -978,7 +907,7 @@ function parseLaunchResults(value: string): WorkspaceLaunchResult[] {
 
 function parseConfigSnapshot(value: string): WorkspaceConfig | null {
   try {
-    const parsed = JSON.parse(value) as Partial<WorkspaceConfig>;
+    const { appSnapshot: _snapshot, ...parsed } = JSON.parse(value) as Partial<WorkspaceConfig> & { appSnapshot?: unknown };
     if (!parsed || typeof parsed !== 'object' || typeof parsed.name !== 'string' || typeof parsed.intentionTemplate !== 'string') return null;
     return { ...DEFAULT_WORKSPACE_CONFIG, ...parsed };
   } catch {

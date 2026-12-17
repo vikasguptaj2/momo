@@ -1,0 +1,27 @@
+# Personal cloud
+
+The desktop keeps a separate SQLite database for each verified account. New accounts begin with sync off. A user can enable it in Settings. Existing device profiles stay separate. Sign-out retains the account’s local data and pending edits for the next sign-in on this Windows profile.
+
+## Deployment
+
+1. Select the intended Supabase project. Enable password registration and email confirmation. Configure the confirmation redirect, email delivery, signup limits and abuse controls. Avoid anonymous sign-ins. Verify registration, confirmation and sign-in with two disposable test accounts.
+2. Review [the migration](../supabase/migrations/20261217071240_scout_replica.sql) and apply it through the project’s normal Supabase migration pipeline. The desktop uses the Data API with the public schema. Keep `scout_private` outside exposed schemas. Keep the Auth tables private. The helper checks the verified user and active session, so the project needs standard Supabase Auth sessions and JWTs containing a session ID. Run security and performance advisors against staging.
+3. Copy the **public** project URL and **publishable** key into the desktop build environment using [the example file](../.env.example). Rebuild. No database password, service key or Cloudinary credential belongs in this environment.
+4. Deploy [scout-avatar](../supabase/functions/scout-avatar/index.ts) as a Supabase Edge Function with [the function configuration](../supabase/config.toml). The handler verifies every bearer against Supabase Auth before accessing Cloudinary. Set `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY` and `CLOUDINARY_API_SECRET` exclusively in the function’s secret store. Set `SCOUT_PUBLISHABLE_KEY` there if the automatic `SUPABASE_ANON_KEY` is unavailable. Use a dedicated Cloudinary environment per deployment. Require authenticated image delivery and configure usage limits.
+5. Validate registration, isolated accounts, upload, view, replacement, removal, offline editing and conflict review in staging. Check revocation during sync. Test both a normal restart and a crash with queued work. Inspect the desktop build for secrets before distribution. Never commit credentials. Rotate any previously exposed keys before live use.
+
+## Data boundaries
+
+Sync includes projects, tasks, daily priorities, closed focus history and resume notes. Text in these records can contain personal information. Active timers, launch paths and arguments, workspace resources, credentials, raw activity, browser data, journals, reflections and Scout memories remain local. The desktop sends no historical device-profile data on account registration. Photos are a separate explicit upload, independent of work sync. The desktop sends a reduced JPEG copy, and the function signs Cloudinary requests under a fixed authenticated ID derived from the verified user. The renderer receives image bytes. Remove the account photo before deleting the Auth user, or use an administrative cleanup job for the associated Cloudinary asset.
+
+SQLite triggers queue record IDs and unique mutation identifiers in the same transaction as local changes. The first opt-in queues existing records in this account. Subsequent edits coalesce per key, including while paused. A sync cycle fetches up to 100 changed records at a time, then pushes up to 25 queued changes with optimistic revision checks. Normal polling runs every minute. Failures back off to ten minutes. Manual sync is available in Settings.
+
+Remote records are validated before transactionally applying a page and moving the cursor. One daily plan is one record, preserving its ordering and primary priority. Active timers cannot be started remotely. Stale writes do not replace a newer version. The next pull saves competing versions for review in Settings. A resolution checks both the local mutation and cloud revision again. Selecting one version discards the other. A later competing cloud edit prompts another review. Offline deletion propagates via a tombstone with a null payload. The key and revision remain so long-offline devices learn about the deletion.
+
+Pausing sync leaves existing server copies intact. The cloud database contains the latest synchronized records and tombstones, with no version archive or end-to-end encryption. Use backups for historical recovery. Deleting the Auth user cascades to these database records. Retention of local databases, provider backups and Cloudinary media is separate. This implementation does not erase offline replicas on other machines.
+
+## Verification
+
+Run `npm test -- src/main/cloud` with the Node-compatible SQLite build. The tests use in-memory SQLite, a simulated revision server and mocked requests for Cloudinary. For the SQL regression, run `psql -X -v ON_ERROR_STOP=1 -f supabase/tests/replica.sql` from this application directory **only against an empty, disposable PostgreSQL cluster**. The script simulates Supabase Auth tables and roles and rolls back the transaction. It should never target a Supabase project or an existing database.
+
+See [Supabase row security](https://supabase.com/docs/guides/database/postgres/row-level-security), [Edge Function authentication](https://supabase.com/docs/guides/functions/auth), [Cloudinary signatures](https://cloudinary.com/documentation/authentication_signatures) and [authenticated delivery](https://cloudinary.com/documentation/control_access_to_media).

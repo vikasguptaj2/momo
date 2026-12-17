@@ -80,6 +80,7 @@ describe('P2.2 — Advanced Workspaces Verification', () => {
       });
 
       // Create "Frontend" child profile sharing the base
+      workspace.approveFolderSelection('C:\\Projects\\Monorepo\\frontend');
       const frontendProfile = workspace.createProfile(savedBase.id!, 'Frontend Dev', {
         launchArgs: '--folder-uri vscode-remote://frontend',
         workingDirectory: 'C:\\Projects\\Monorepo\\frontend',
@@ -89,9 +90,9 @@ describe('P2.2 — Advanced Workspaces Verification', () => {
           port: '3000'
         }
       });
-      workspace.approveFolderSelection('C:\\Projects\\Monorepo\\frontend');
 
       // Create "Backend" child profile sharing the base
+      workspace.approveFolderSelection('C:\\Projects\\Monorepo\\backend');
       const backendProfile = workspace.createProfile(savedBase.id!, 'Backend API', {
         launchArgs: '--folder-uri vscode-remote://backend',
         workingDirectory: 'C:\\Projects\\Monorepo\\backend',
@@ -102,7 +103,6 @@ describe('P2.2 — Advanced Workspaces Verification', () => {
           port: '8080'
         }
       });
-      workspace.approveFolderSelection('C:\\Projects\\Monorepo\\backend');
 
       // Verify effective config for Frontend
       const effectiveFrontend = workspace.getEffectiveConfig(frontendProfile.id);
@@ -511,9 +511,9 @@ describe('P2.2 — Advanced Workspaces Verification', () => {
       expect(shareablePkg.workspaceApps[0]!.executablePath).toBe('test.exe');
       expect(shareablePkg.workspaceApps[0]!.workingDirectory).toBe('');
 
-      // Machine paths stored separately for template reuse
-      expect(shareablePkg.machinePaths).toBeDefined();
-      expect(shareablePkg.machinePaths?.idePath).toBe('C:\\Users\\alice\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe');
+      // A template intended to leave the user's machine must not leak local paths in metadata.
+      expect(shareablePkg.machinePaths).toBeUndefined();
+      expect(JSON.stringify(shareablePkg)).not.toContain('alice');
     });
 
     it('rejects oversized workspace import packages exceeding 512 KB', () => {
@@ -589,7 +589,7 @@ describe('P2.2 — Advanced Workspaces Verification', () => {
 
   describe('7. Workspace State Snapshot, Honest Restoration, and Health Checks', () => {
     it('captures workspace state snapshot with honest limitation disclaimer', async () => {
-      const { workspace } = createTestHarness();
+      const { workspace, db } = createTestHarness();
       const preset = workspace.createPreset('coding');
 
       // Save valid paths
@@ -601,14 +601,17 @@ describe('P2.2 — Advanced Workspaces Verification', () => {
         projectPath: 'C:\\Repo'
       });
 
-      // Capture snapshot directly
+      db.prepare(`INSERT INTO workspace_runs
+        (id,preset_id,preset_name,task_title,focus_minutes,status,launch_results_json,started_at,config_snapshot_json)
+        VALUES ('test-run-id',?,?,'Edit repository',25,'completed','[]',?,?)`)
+        .run(preset.id, preset.name, new Date().toISOString(), JSON.stringify(workspace.getConfig(preset.id)));
       const snapshot = await workspace.captureRunStateSnapshot('test-run-id');
       expect(snapshot.limitations).toContain(WINDOWS_STATE_RESTORE_LIMITATION);
       expect(snapshot.limitations[0]).toContain('Because Windows applications manage their own internal session state');
     });
 
     it('reports per-action results when restoring workspace state', async () => {
-      const { workspace } = createTestHarness();
+      const { workspace, db } = createTestHarness();
 
       const mockSpawner = async (exec: string) => {
         if (exec.includes('broken.exe')) {
@@ -644,6 +647,13 @@ describe('P2.2 — Advanced Workspaces Verification', () => {
         },
         confirmRestore: true
       };
+
+      // A renderer-supplied app list is insufficient without the matching saved run.
+      await expect(workspace.restoreRunState(restoreRequest, { spawner: mockSpawner })).rejects.toThrow(/saved resources/);
+      db.prepare(`INSERT INTO workspace_runs
+        (id,preset_id,preset_name,task_title,focus_minutes,status,launch_results_json,started_at,config_snapshot_json)
+        VALUES ('snapshot-run-1','preset-1','Coding Session','Edit repository',25,'completed','[]',?,?)`)
+        .run(new Date().toISOString(), JSON.stringify({ ...DEFAULT_WORKSPACE_CONFIG, id: 'preset-1', appSnapshot: restoreRequest.snapshot.apps }));
 
       const result = await workspace.restoreRunState(restoreRequest, { spawner: mockSpawner });
 

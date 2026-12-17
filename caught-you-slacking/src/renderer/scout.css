@@ -1,0 +1,22 @@
+.little-scout { display:block; flex-shrink:0; overflow:visible; max-width:100%; }
+.little-scout .blink { transform-origin:center; transform-box:fill-box; animation:scout-blink 5.6s infinite; }
+.little-scout .wag { transform-origin:145px 180px; animation:scout-tail 3.9s ease-in-out infinite; }
+.little-scout .scout-head { transform-origin:110px 143px; animation:scout-breathe 4.2s ease-in-out infinite; }
+.little-scout[data-mood="listening"] .scout-head,.little-scout[data-mood="curious"] .scout-head,.little-scout[data-mood="thinking"] .scout-head { animation:scout-tilt .35s ease-out both; }
+.little-scout[data-mood="celebrating"] .scout-head { animation:scout-nod .36s ease-in-out 3; }
+.little-scout[data-mood="resting"] .scout-head { transform:translateY(8px) rotate(-6deg); animation:none; }
+.little-scout[data-mood="resting"] .wag,.little-scout[data-mood="focused"] .wag { animation:none; }
+.little-scout[data-mood="speaking"] .chatter { transform-origin:110px 116px; animation:scout-talk .37s ease-in-out infinite; }
+@keyframes scout-tail {0%,60%,100%{transform:rotate(0)}70%,90%{transform:rotate(12deg)}80%{transform:rotate(-7deg)}}
+@keyframes scout-breathe {50%{transform:translateY(2.6px) rotate(1.5deg)}}
+@keyframes scout-tilt {to{transform:rotate(9deg)}}
+@keyframes scout-nod {50%{transform:translateY(-6px) rotate(-4deg)}}
+@keyframes scout-talk {50%{transform:scaleY(.26)}}
+@keyframes scout-blink {0%,85%,89%,100%{transform:scaleY(1)}87%{transform:scaleY(.08)}}
+/* Settle after greeting the user. Keep the desktop character responsive to interaction. */
+.day-scout:not(:hover,:focus-visible) .little-scout :is(.blink,.wag,.scout-head),
+.ws-sheet .little-scout :is(.blink,.wag,.scout-head),
+.ambient:not(:hover,:focus-within) .little-scout :is(.blink,.wag,.scout-head) { animation-iteration-count:2; }
+.little-scout[data-mood="resting"] .blink { animation:none; }
+[data-cys-reduced-motion="true"] .little-scout *, .little-scout.still * {animation:none!important}
+@media (prefers-reduced-motion:reduce){.little-scout *{animation:none!important}}

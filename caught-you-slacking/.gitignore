@@ -12,6 +12,7 @@ Thumbs.db
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
+.backups/
 native/**/bin/
 native/**/obj/
 resources/windows-monitor/

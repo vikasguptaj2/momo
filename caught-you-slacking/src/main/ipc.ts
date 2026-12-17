@@ -1,4 +1,6 @@
-import { app, ipcMain, BrowserWindow, dialog, shell, screen } from 'electron';
+import { app, ipcMain as electronIpc, BrowserWindow, dialog, shell, screen } from 'electron';
+import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
 import { writeFile, copyFile, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
@@ -8,7 +10,7 @@ import {
   moodCheckinSchema, moodCheckinUpdateSchema, reflectionSchema, reflectionUpdateSchema, recoveryResponseSchema, startFocusSchema, ruleInputSchema,
   settingPatchSchema, workspaceConfigSchema, routineInputSchema, focusExtendSchema, breakStartSchema,
   breakEndSchema, breakReflectionSchema, deleteHistoryOptionsSchema, workspaceRestoreRequestSchema,
-  breadcrumbInputSchema, bulkTaskActionSchema
+  breadcrumbInputSchema, bulkTaskActionSchema, workspaceAppGroupItemSchema
 } from '../shared/validation.js';
 import type { Storage } from './database/storage.js';
 import { appRules } from './database/schema.js';
@@ -29,6 +31,8 @@ import type { ReadinessService } from './services/readiness.js';
 import type { BrowserBridgeService } from './services/browser_bridge.js';
 import { defaultNotificationService } from './services/notifications.js';
 import { ReportsService } from './services/reports.js';
+import { ScoutService } from './services/scout.js';
+import { WindowsVoice } from './services/voice.js';
 import type { DashboardData, AppCategory, WorkspaceConfig, P1JournalInput, P1JournalUpdateInput, P1JournalQueryOptions, P1RitualInput, WeeklyReviewOptions, SaveWeeklyReviewInput, UpdateWeeklyReviewInput, WorkspaceDisplayLayout, WorkspaceRestoreRequest, ScoutPosition, NotificationCategory } from '../shared/types.js';
 
 export interface IpcServices {
@@ -39,10 +43,68 @@ export interface IpcServices {
   browserBridge?: BrowserBridgeService;
 }
 
-export function registerIpc(services: IpcServices, broadcast: (channel: string, payload?: unknown) => void) {
+export function registerIpc(services: IpcServices, broadcast: (channel: string, payload?: unknown) => void, trusted: (sender: Electron.WebContents) => boolean) {
+  const companionChannels = new Set([
+    'scout:ask', 'scout:preferences', 'scout:voice', 'scout:panel', 'profile:get', 'scout:remember',
+    'companion:close', 'companion:state', 'companion:mute', 'companion:unmute', 'companion:action', 'recovery:respond'
+  ]);
+  const ipcMain: Pick<Electron.IpcMain, 'handle'> = {
+    handle(channel, listener) {
+      electronIpc.handle(channel, (event, ...args) => {
+        if (!trusted(event.sender) || event.senderFrame !== event.sender.mainFrame ||
+          (services.companion.owns(event.sender.id) && !companionChannels.has(channel))) {
+          throw new Error('This action is unavailable in this window.');
+        }
+        return listener(event, ...args);
+      });
+    }
+  };
   const { storage, focus, breaks, activity, settings, monitor, companion, milestones, workspace, productivity, recovery, routines, p1, p2, readiness, browserBridge } = services;
   const reports = new ReportsService(storage, focus, breaks, settings, () => productivity.getProfile());
   const refresh = () => broadcast('dashboard:updated');
+  const scout = new ScoutService(services, reports, refresh);
+  const voice = new WindowsVoice(services);
+  const showApp = () => {
+    const main = BrowserWindow.getAllWindows().find(window => !companion.owns(window.webContents.id));
+    if (main?.isMinimized()) main.restore();
+    main?.show();
+    main?.focus();
+  };
+  app.once('before-quit', () => voice.cancel());
+  const pendingMemory = new WeakMap<Electron.WebContents, { text: string; expires: number }>();
+  ipcMain.handle('scout:remember', (event, text: unknown) => {
+    const proposed = pendingMemory.get(event.sender);
+    pendingMemory.delete(event.sender);
+    if (!proposed || proposed.text !== text || proposed.expires < Date.now()) throw new Error('Ask Scout to remember this again before saving.');
+    p1.addJournal({ kind: 'memory', memoryType: 'note', title: proposed.text, isApprovedMemory: true, scoutMayMention: true, sourceEvent: 'scout_chat' });
+  });
+  ipcMain.handle('scout:ask', (event, input: unknown) => {
+    pendingMemory.delete(event.sender);
+    const reply = scout.ask(input);
+    if (reply.memory) pendingMemory.set(event.sender, { text: reply.memory, expires: Date.now() + 300000 });
+    if (reply.work) {
+      showApp();
+      broadcast('work:open', reply.work);
+    }
+    voice.offer(event.sender.id, reply.message);
+    return reply;
+  });
+  ipcMain.handle('scout:preferences', () => p1.getPreferences());
+  ipcMain.handle('scout:voice', (event, request: unknown) => voice.handle(event.sender.id, request));
+  ipcMain.handle('scout:panel', (event, expanded: unknown) => {
+    if (companion.owns(event.sender.id) && typeof expanded === 'boolean') companion.expand(expanded);
+  });
+  ipcMain.handle('work:latest', (_event, runId: unknown) => workspace.latestWork(runId));
+  ipcMain.handle('work:prepare', (_event, input: unknown) => workspace.prepareWork(input));
+  ipcMain.handle('work:confirm', async (_event, token: unknown) => {
+    const result = await workspace.confirmWork(token);
+    if (result.started && result.focusSession && !result.resuming) {
+      void p2.triggerEventAutomations('workspace_started', { presetId: result.presetId });
+      void p2.triggerEventAutomations('focus_started', { sessionId: result.focusSession.id, taskId: result.focusSession.taskId });
+    }
+    refresh();
+    return result;
+  });
   const celebrateMilestones = () => {
     for (const milestone of milestones.newlyUnlocked()) companion.emit('complete', `Badge unlocked: ${milestone.title}. ${milestone.description}`);
     const relationshipMilestones = p1.evaluateRelationshipMilestones();
@@ -266,10 +328,40 @@ export function registerIpc(services: IpcServices, broadcast: (channel: string, 
     refresh();
     return res;
   });
-  ipcMain.handle('p2:workspace-app-save', (_event, input: unknown) => { if (!input || typeof input !== 'object') throw new Error('Invalid workspace application.'); return p2.saveWorkspaceApp(input as P2WorkspaceAppInput); });
-  ipcMain.handle('p2:workspace-app-pick', async event => { const parent=BrowserWindow.fromWebContents(event.sender); const options={title:'Choose an additional workspace application',properties:['openFile'] as Array<'openFile'>,filters:[{name:'Windows applications',extensions:['exe']}]}; const result=parent?await dialog.showOpenDialog(parent,options):await dialog.showOpenDialog(options); return result.canceled?null:result.filePaths[0]??null; });
+  ipcMain.handle('p2:workspace-app-save', (_event, input: unknown) => {
+    const item = workspaceAppGroupItemSchema.parse(input);
+    if (!workspace.isApprovedApplication(item)) throw new Error('Choose the application using the file picker first.');
+    const saved = p2.saveWorkspaceApp(item);
+    refresh();
+    return saved;
+  });
+  ipcMain.handle('p2:workspace-app-pick', async event => {
+    const parent = BrowserWindow.fromWebContents(event.sender);
+    if (!parent) return null;
+    const result = await dialog.showOpenDialog(parent, {
+      title: 'Choose an additional workspace application', properties: ['openFile'],
+      filters: [{ name: 'Windows applications', extensions: ['exe'] }]
+    });
+    const file = result.canceled ? null : result.filePaths[0] ?? null;
+    if (file) workspace.approveExecutableSelection(file);
+    return file;
+  });
   ipcMain.handle('p2:workspace-app-delete', (_event, id: unknown) => { p2.deleteWorkspaceApp(String(id)); refresh(); });
-  ipcMain.handle('p2:workspace-app-launch', (_event, presetId: unknown) => p2.launchWorkspaceApps(String(presetId)));
+  ipcMain.handle('p2:workspace-app-launch', async (event, presetId: unknown) => {
+    const parent = BrowserWindow.fromWebContents(event.sender);
+    if (!parent || typeof presetId !== 'string' || presetId.length > 80) throw new Error('Select a workspace.');
+    const apps = () => workspace.getWorkspaceApps(presetId).filter(a => a.presetId === presetId && a.enabled);
+    const selected = apps();
+    if (!selected.length) throw new Error('No applications are enabled for this workspace.');
+    const answer = await dialog.showMessageBox(parent, {
+      type: 'question', buttons: ['Cancel', 'Open applications'], defaultId: 0, cancelId: 0,
+      message: 'Open these applications?',
+      detail: selected.map(a => [a.executablePath, JSON.stringify(a.arguments), a.workingDirectory].filter(Boolean).join('\n')).join('\n\n')
+    });
+    if (answer.response !== 1) throw new Error('Launch cancelled.');
+    if (JSON.stringify(selected) !== JSON.stringify(apps())) throw new Error('Applications changed. Review again.');
+    return p2.launchWorkspaceApps(presetId);
+  });
   ipcMain.handle('p2:website-rule-save', (_event, input: unknown) => { if (!input || typeof input !== 'object') throw new Error('Invalid website rule.'); return p2.saveWebsiteRule(input as P2WebsiteRuleInput); });
   ipcMain.handle('p2:website-rule-delete', (_event, id: unknown) => { p2.deleteWebsiteRule(String(id)); refresh(); });
   ipcMain.handle('p2:website-exception', (_event, domain: unknown, minutes: unknown) => { const result=p2.saveWebsiteException(String(domain),Number(minutes)||15); refresh(); return result; });
@@ -521,36 +613,37 @@ export function registerIpc(services: IpcServices, broadcast: (channel: string, 
     await writeFile(result.filePath, JSON.stringify(pkg, null, 2), 'utf8');
     return result.filePath;
   });
-  ipcMain.handle('p2:data-import-preview', async (event, filePathOrJson?: unknown) => {
-    let content = '';
-    if (typeof filePathOrJson === 'string' && (filePathOrJson.trim().startsWith('{') || filePathOrJson.trim().startsWith('['))) {
-      content = filePathOrJson;
-    } else if (typeof filePathOrJson === 'string' && filePathOrJson.trim()) {
-      const { readFile } = await import('node:fs/promises');
-      content = await readFile(filePathOrJson, 'utf8');
+  let reviewed: { token: string; owner: number; content: string; expires: number } | undefined;
+  ipcMain.handle('p2:data-import-preview', async (event, raw?: unknown) => {
+    reviewed = undefined;
+    let content: string;
+    if (typeof raw === 'string' && raw.trim().startsWith('{')) {
+      content = raw;
     } else {
       const parent = BrowserWindow.fromWebContents(event.sender);
-      const result = parent
-        ? await dialog.showOpenDialog(parent, { title: 'Select CaughtYouSlacking JSON export to import', properties: ['openFile'], filters: [{ name: 'JSON Package', extensions: ['json'] }] })
-        : await dialog.showOpenDialog({ title: 'Select CaughtYouSlacking JSON export to import', properties: ['openFile'], filters: [{ name: 'JSON Package', extensions: ['json'] }] });
-      if (result.canceled || !result.filePaths[0]) return null;
-      const { readFile } = await import('node:fs/promises');
-      content = await readFile(result.filePaths[0], 'utf8');
+      if (!parent) return null;
+      const selection = await dialog.showOpenDialog(parent, {
+        title: 'Review a CaughtYouSlacking export', properties: ['openFile'],
+        filters: [{ name: 'JSON package', extensions: ['json'] }]
+      });
+      const file = selection.filePaths[0];
+      if (selection.canceled || !file) return null;
+      if ((await stat(file)).size > 64 * 1024 * 1024) throw new Error('This export exceeds 64 MB. Use a database restore instead.');
+      content = await readFile(file, 'utf8');
     }
-    return p2.previewDataImport(content);
+    const preview = p2.previewDataImport(content);
+    if (!preview.valid) return preview;
+    const token = randomUUID();
+    reviewed = { token, owner: event.sender.id, content, expires: Date.now() + 300000 };
+    setTimeout(() => { if (reviewed?.token === token) reviewed = undefined; }, 300000).unref();
+    return { ...preview, token };
   });
-  ipcMain.handle('p2:data-import-execute', async (event, filePathOrJson: unknown, mode?: unknown) => {
-    let content = '';
-    if (typeof filePathOrJson === 'string' && (filePathOrJson.trim().startsWith('{') || filePathOrJson.trim().startsWith('['))) {
-      content = filePathOrJson;
-    } else if (typeof filePathOrJson === 'string' && filePathOrJson.trim()) {
-      const { readFile } = await import('node:fs/promises');
-      content = await readFile(filePathOrJson, 'utf8');
-    } else {
-      throw new Error('No import data provided.');
-    }
-    const importMode = mode === 'replace' ? 'replace' : 'merge';
-    const result = p2.executeDataImport(content, importMode);
+  ipcMain.handle('p2:data-import-execute', async (event, token: unknown, mode?: unknown) => {
+    const review = reviewed;
+    if (!review || token !== review.token || review.owner !== event.sender.id || Date.now() > review.expires) throw new Error('Review the file before importing it.');
+    if (focus.current() || breaks.current()) throw new Error('Finish your session before importing data.');
+    reviewed = undefined;
+    const result = await p2.executeDataImport(review.content, mode === 'replace' ? 'replace' : 'merge');
     refresh();
     return result;
   });
@@ -613,14 +706,6 @@ export function registerIpc(services: IpcServices, broadcast: (channel: string, 
   ipcMain.handle('workspace:delete-preset', (_event, id: unknown) => { if (typeof id !== 'string' || id.length > 80) throw new Error('Invalid preset ID.'); workspace.deletePreset(id); refresh(); });
   ipcMain.handle('workspace:save-config', (_event, input: unknown) => { const result = workspace.saveConfig(workspaceConfigSchema.parse(input)); refresh(); return result; });
   ipcMain.handle('workspace:preview', (_event, input: unknown) => workspace.preview(workspaceConfigSchema.parse(input)));
-  ipcMain.handle('workspace:start', (_event, input: unknown) => {
-    const parsed = workspaceConfigSchema.parse(input);
-    return workspace.start(parsed).then(result => {
-      if (result.started) void p2.triggerEventAutomations('workspace_started', { presetId: parsed.id });
-      refresh();
-      return result;
-    });
-  });
   ipcMain.handle('workspace:save-app-rule', (_event, input: unknown) => {
     if (!input || typeof input !== 'object') throw new Error('Invalid workspace rule.');
     const value = input as Record<string, unknown>;
@@ -643,6 +728,17 @@ export function registerIpc(services: IpcServices, broadcast: (channel: string, 
     const result = parent ? await dialog.showOpenDialog(parent, options) : await dialog.showOpenDialog(options);
     const selected = result.canceled ? null : result.filePaths[0] ?? null;
     if (selected) workspace.approveExecutableSelection(selected);
+    return selected;
+  });
+  ipcMain.handle('workspace:pick-file', async event => {
+    const parent = BrowserWindow.fromWebContents(event.sender);
+    if (!parent) return null;
+    const result = await dialog.showOpenDialog(parent, {
+      title: 'Choose a workspace document', properties: ['openFile'],
+      filters: [{ name: 'Documents and images', extensions: ['pdf', 'txt', 'md', 'docx', 'xlsx', 'pptx', 'png', 'jpg', 'jpeg'] }]
+    });
+    const selected = result.canceled ? null : result.filePaths[0] ?? null;
+    if (selected) workspace.approveFileSelection(selected);
     return selected;
   });
   ipcMain.handle('workspace:pick-folder', async event => {
@@ -791,7 +887,7 @@ export function registerIpc(services: IpcServices, broadcast: (channel: string, 
   ipcMain.handle('routines:complete-step', () => { const currentRoutine = routines.current(); const currentStep = currentRoutine?.steps[currentRoutine.currentStepIndex]; if (currentStep?.kind === 'focus' && focus.current()) throw new Error('Finish the focus session before completing this routine step.'); if (currentStep?.kind === 'break' && breaks.current()) throw new Error('Finish the timed break before completing this routine step.'); const result = routines.completeCurrentStep(); refresh(); return result; });
   ipcMain.handle('routines:cancel', () => { routines.cancelCurrent(); refresh(); });
 
-  ipcMain.handle('focus:start', (_event, input: unknown) => { const parsed = startFocusSchema.parse(input); if (breaks.current()) throw new Error('Finish your break before starting a focus session.'); if (!parsed.workspaceRunId) companion.clearWorkspaceMode(); const result = focus.start(parsed); void p2.triggerEventAutomations('focus_started', { sessionId: result.id, taskId: result.taskId }); refresh(); return result; });
+  ipcMain.handle('focus:start', (_event, input: unknown) => { const parsed = startFocusSchema.parse(input); if (breaks.current()) throw new Error('Finish your break before starting a focus session.'); if (parsed.workspaceRunId) throw new Error('Use workspace preview to start linked focus.'); companion.clearWorkspaceMode(); const result = focus.start(parsed); void p2.triggerEventAutomations('focus_started', { sessionId: result.id, taskId: result.taskId }); refresh(); return result; });
   ipcMain.handle('focus:pause', () => { const result = focus.pause(); void p2.triggerEventAutomations('focus_paused'); refresh(); return result; });
   ipcMain.handle('focus:resume', () => { if (breaks.current()) throw new Error('Finish your break before resuming focus.'); const result = focus.resume(); refresh(); return result; });
   ipcMain.handle('focus:end', (_event, completed: unknown) => { if (typeof completed !== 'boolean') throw new Error('Invalid completion flag.'); if (breaks.current()) throw new Error('Finish or cancel your break before ending the focus session.'); const result = focus.end(completed); companion.clearWorkspaceMode(); if (completed) { celebrateMilestones(); void p2.triggerEventAutomations('focus_completed'); } refresh(); return result; });
@@ -838,6 +934,47 @@ export function registerIpc(services: IpcServices, broadcast: (channel: string, 
     );
   });
   ipcMain.handle('settings:get', () => settings.get());
+  ipcMain.handle('setup:complete', (_event, input: unknown) => {
+    const before = settings.get();
+    if (before.onboardingCompleted) throw new Error('Setup is already complete. Use Settings for changes.');
+    const draft = z.object({
+      preferredName: z.string().trim().max(60), goal: z.string().trim().max(240),
+      userType: profileSchema.shape.userType, communicationStyle: profileSchema.shape.communicationStyle,
+      taskTitle: z.string().trim().max(160), taskMinutes: z.int().min(5).max(240),
+      enableTracking: z.boolean(), captureWindowTitles: z.boolean()
+    }).nullable().parse(input);
+    const result = storage.raw.transaction(() => {
+      let taskId: string | undefined;
+      if (draft) {
+        productivity.saveProfile({
+          preferredName: draft.preferredName || 'Friend', currentGoal: draft.goal, userType: draft.userType,
+          communicationStyle: draft.communicationStyle, defaultFocusMinutes: draft.taskMinutes
+        });
+        if (draft.taskTitle) {
+          const plan = productivity.getDailyPlan();
+          if (plan.items.length >= 30) throw new Error('Today is full. Leave the first task empty for now.');
+          const task = productivity.createTask(taskInputSchema.parse({ title: draft.taskTitle, estimatedMinutes: draft.taskMinutes }));
+          taskId = task.id;
+          productivity.saveDailyPlan({
+            date: plan.date, primaryTaskId: plan.primaryTaskId ?? task.id, taskIds: [...plan.items.map(t => t.taskId), task.id]
+          });
+        }
+      }
+      const updated = settings.update({
+        onboardingCompleted: true, trackingEnabled: !!draft?.enableTracking,
+        captureWindowTitles: !!(draft?.enableTracking && draft.captureWindowTitles)
+      });
+      return { settings: updated, taskId };
+    })();
+    if (before.trackingEnabled || result.settings.trackingEnabled) {
+      monitor.stop();
+      activity.reset();
+      if (result.settings.trackingEnabled) monitor.start(result.settings.captureWindowTitles);
+    }
+    if (result.taskId) void p2.triggerEventAutomations('task_created', { taskId: result.taskId });
+    refresh();
+    return result;
+  });
   ipcMain.handle('settings:update', (_event, patch: unknown) => {
     const parsed = settingPatchSchema.parse(patch); const before = settings.get(); const after = settings.update(parsed);
     if (before.showCompanion !== after.showCompanion) { if (after.showCompanion) companion.open(); else companion.close(); }
@@ -869,34 +1006,23 @@ export function registerIpc(services: IpcServices, broadcast: (channel: string, 
   ipcMain.handle('companion:state', () => companion.getState());
   ipcMain.handle('app:navigate', (_event, page: unknown) => {
     if (typeof page === 'string') {
-      const main = BrowserWindow.getAllWindows().find(win => { const [width = 0] = win.getSize(); return width > 500; });
-      main?.show();
-      main?.focus();
+      showApp();
       broadcast('app:navigate', page);
     }
   });
   ipcMain.handle('companion:action', (_event, action: unknown, targetPage?: unknown) => {
     if (typeof action !== 'string') throw new Error('Invalid companion action.');
     const navigateTo = (page: string) => {
-      const main = BrowserWindow.getAllWindows().find(win => { const [width = 0] = win.getSize(); return width > 500; });
-      main?.show();
-      main?.focus();
+      showApp();
       broadcast('app:navigate', page);
     };
 
     if (action === 'start-short-focus') {
-      if (breaks.current()) throw new Error('Finish your break before starting a focus session.');
-      if (focus.current()) throw new Error('Finish or pause your current session first.');
-      const plan = productivity.getDailyPlan();
-      const primary = plan.items.find(item => item.kind === 'primary');
-      const title = primary?.title ?? 'A small step';
-      const session = focus.start({ taskId: primary?.taskId ?? null, taskTitle: title, plannedMinutes: 25 });
-      companion.emitAuthored('focus_start', { title: `Let's work on ${title}` });
-      refresh();
-      return session;
+      scout.ask('Start focus');
+      return focus.current();
     }
     if (action === 'take-break') {
-      recovery.respond('break');
+      scout.ask('Take a break');
       return;
     }
     if (action === 'resume-focus') {
@@ -958,7 +1084,6 @@ export function registerIpc(services: IpcServices, broadcast: (channel: string, 
     companion.triggerGesture(gesture as any);
   });
 
-  ipcMain.on('renderer:ready', event => { BrowserWindow.fromWebContents(event.sender); });
 }
 
 function moodMessage(mood: string, energy: number): string {

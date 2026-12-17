@@ -39,6 +39,12 @@ export interface AppLaunchSpec {
 
 const DANGEROUS_ENV_VARS = new Set([
   'NODE_OPTIONS',
+  'PATH',
+  'COMSPEC',
+  'ELECTRON_RUN_AS_NODE',
+  'NODE_PATH',
+  'NODE_EXTRA_CA_CERTS',
+  'DOTNET_STARTUP_HOOKS',
   'LD_PRELOAD',
   'DYLD_INSERT_LIBRARIES',
   'PYTHONPATH',
@@ -464,8 +470,11 @@ export async function launchAppWithHealthCheck(
     };
   }
 
+  const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+    !/^(CYS_|SUPABASE_|CLOUDINARY_|ELECTRON_)|(?:_TOKEN|_SECRET|_PASSWORD|_API_KEY)$/i.test(key)
+  ));
   const cleanEnv = {
-    ...process.env,
+    ...inherited,
     ...sanitizeEnvVars(spec.env)
   };
 
@@ -667,12 +676,11 @@ export async function orchestrateWorkspaceLaunch(
         }
 
         // Check if any prerequisite dependency failed
-        const deps = (spec.dependsOn ?? [])
-          .map(dep => specMap.get(dep)?.id ?? dep)
-          .filter(depId => specMap.has(depId));
+        const deps = (spec.dependsOn ?? []).map(dep => specMap.get(dep)?.id ?? dep);
 
         const failedDep = deps.find(d => resultsMap.get(d)?.status !== 'launched');
         if (failedDep) {
+          if (spec.required) hasRequiredFailure = true;
           const depLabel = specMap.get(failedDep)?.label || failedDep;
           const depRes = resultsMap.get(failedDep);
           const reason = depRes?.status === 'failed' ? 'failed' : 'was skipped';
@@ -717,7 +725,7 @@ export async function orchestrateWorkspaceLaunch(
 
   const results = specs.map(s => resultsMap.get(s.id)!);
   const allSuccess = results.every(r => r && r.status === 'launched');
-  return { allSuccess, hasRequiredFailure, results };
+  return { allSuccess, hasRequiredFailure: hasRequiredFailure || results.some(r => r.required && r.status !== 'launched' && r.status !== 'cancelled'), results };
 }
 
 /**
@@ -851,7 +859,6 @@ export function exportWorkspaceProfile(
   options?: { shareable?: boolean }
 ): WorkspaceExportPackage {
   const isShareable = Boolean(options?.shareable);
-  const machinePaths: Record<string, string> = {};
 
   // Strip secrets
   const cleanEnv: Record<string, string> = {};
@@ -872,33 +879,24 @@ export function exportWorkspaceProfile(
   let exportApps = [...workspaceApps];
 
   if (isShareable) {
-    if (preset.idePath) {
-      machinePaths['idePath'] = preset.idePath;
-      exportPreset.idePath = '${projectDir}/editor.exe';
-    }
-    if (preset.projectPath) {
-      machinePaths['projectPath'] = preset.projectPath;
-      exportPreset.projectPath = '${projectDir}';
-    }
-    if (preset.terminalPath) {
-      machinePaths['terminalPath'] = preset.terminalPath;
-      exportPreset.terminalPath = '';
-    }
-    if (preset.workingDirectory) {
-      machinePaths['workingDirectory'] = preset.workingDirectory;
-      exportPreset.workingDirectory = '';
-    }
-
+    exportPreset.idePath = preset.idePath ? '${projectDir}/editor.exe' : '';
+    exportPreset.projectPath = preset.projectPath ? '${projectDir}' : '';
+    exportPreset.terminalPath = '';
+    exportPreset.workingDirectory = '';
+    exportPreset.resourcePath = '';
+    exportPreset.launchArgs = '';
+    exportPreset.variables = {};
+    exportPreset.projectId = null;
+    exportPreset.baseWorkspaceId = null;
+    exportPreset.routineId = null;
+    exportPreset.browserShortcuts = [];
+    exportPreset.docsUrl = '';
     exportApps = workspaceApps.map(app => {
-      if (app.executablePath) {
-        machinePaths[`app_${app.id || app.label}_executable`] = app.executablePath;
-      }
-      if (app.workingDirectory) {
-        machinePaths[`app_${app.id || app.label}_cwd`] = app.workingDirectory;
-      }
       return {
         ...app,
         executablePath: win32.basename(app.executablePath),
+        arguments: [],
+        healthCheckTarget: '',
         workingDirectory: ''
       };
     });
@@ -915,8 +913,7 @@ export function exportWorkspaceProfile(
     })),
     workspaceApps: exportApps,
     websiteRules,
-    shareable: isShareable,
-    machinePaths: Object.keys(machinePaths).length > 0 ? machinePaths : undefined
+    shareable: isShareable
   };
 
   return workspaceExportPackageSchema.parse(pkg) as WorkspaceExportPackage;
@@ -957,6 +954,7 @@ export function importWorkspaceProfile(rawPackageOrJson: unknown): WorkspaceImpo
 
   checkPathTraversal(parsed.preset.idePath, 'idePath');
   checkPathTraversal(parsed.preset.projectPath, 'projectPath');
+  checkPathTraversal(parsed.preset.resourcePath, 'resourcePath');
   checkPathTraversal(parsed.preset.terminalPath, 'terminalPath');
   checkPathTraversal(parsed.preset.workingDirectory, 'workingDirectory');
 
@@ -969,6 +967,7 @@ export function importWorkspaceProfile(rawPackageOrJson: unknown): WorkspaceImpo
 
   // 4. Collect paths for review
   const pathsForReview: string[] = [];
+  if (parsed.preset.resourcePath) pathsForReview.push(parsed.preset.resourcePath);
   if (parsed.preset.idePath && parsed.preset.idePath !== '${projectDir}/editor.exe') {
     pathsForReview.push(parsed.preset.idePath);
   }

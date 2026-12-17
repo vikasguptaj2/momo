@@ -175,7 +175,7 @@ export function AdaptationCentre({ onNavigateToProfile }: { onNavigateToProfile?
       <section className="panel" style={{ borderLeft: '4px solid var(--gold, #d6a84b)' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '12px' }}>
           <div>
-            <div className="eyebrow">P1.8 · TRANSPARENT ADAPTATION CENTRE</div>
+            <div className="eyebrow">Suggestions</div>
             <h2 style={{ margin: '4px 0 6px', fontSize: '20px', color: '#fce4a6' }}>
               What Scout Knows & How It Behaves
             </h2>

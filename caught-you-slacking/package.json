@@ -19,8 +19,9 @@
     "setup:win": "powershell -ExecutionPolicy Bypass -File scripts/setup-windows.ps1",
     "ensure:electron": "install-electron --no",
     "rebuild:native": "electron-builder install-app-deps",
-    "predev": "npm run ensure:electron && npm run rebuild:native",
-    "prebuild": "npm run ensure:electron && npm run rebuild:native"
+    "voice:build": "node scripts/build-voice.mjs",
+    "predev": "npm run voice:build && npm run ensure:electron && npm run rebuild:native",
+    "prebuild": "npm run voice:build && npm run ensure:electron && npm run rebuild:native"
   },
   "dependencies": {
     "better-sqlite3": "^13.0.3",
@@ -61,6 +62,10 @@
       {
         "from": "resources/windows-monitor/WindowsMonitor.exe",
         "to": "windows-monitor/WindowsMonitor.exe"
+      },
+      {
+        "from": "resources/windows-monitor/ScoutVoice.exe",
+        "to": "windows-monitor/ScoutVoice.exe"
       },
       {
         "from": "browser-extension",

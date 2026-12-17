@@ -6,6 +6,14 @@ export class FocusService {
   private deadlineNotifiedSessionId: string | null = null;
   private lastTickMonotonicMs: number | null = null;
   private getActiveBreak?: () => BreakSession | null;
+  private preparingRun: string | null = null;
+
+  /** Reserve the timer while external resources are opening. Always release in finally. */
+  reserveForWorkspace(runId: string): () => void {
+    if (this.preparingRun) throw new Error('A workspace is already opening.');
+    this.preparingRun = runId;
+    return () => { if (this.preparingRun === runId) this.preparingRun = null; };
+  }
 
   constructor(
     private storage: Storage,
@@ -92,6 +100,9 @@ export class FocusService {
   }
 
   start(input: StartFocusInput): FocusSession {
+    if (this.preparingRun && this.preparingRun !== input.workspaceRunId) {
+      throw new Error('Wait for your workspace to open before starting another timer.');
+    }
     if (this.current()) {
       throw new Error('Finish or cancel your current focus session before starting another.');
     }
@@ -135,7 +146,8 @@ export class FocusService {
     return this.current()!;
   }
 
-  resume(): FocusSession {
+  resume(preparedRunId?: string): FocusSession {
+    if (this.preparingRun && this.preparingRun !== preparedRunId) throw new Error('Wait for your workspace to open before resuming.');
     const current = this.current();
     if (!current || current.status !== 'paused') {
       throw new Error('There is no paused focus session to resume.');
@@ -173,13 +185,14 @@ export class FocusService {
     this.deadlineNotifiedSessionId = null;
     this.lastTickMonotonicMs = null;
 
-    this.storage.raw.prepare('UPDATE focus_sessions SET accumulated_seconds = ?, resumed_at = NULL, ended_at = ?, status = ? WHERE id = ?')
-      .run(finalAccumulated, now, status, current.id);
-
-    if (current.workspaceRunId) {
-      this.storage.raw.prepare('UPDATE workspace_runs SET status = ?, completed_at = ? WHERE id = ?')
-        .run(status, now, current.workspaceRunId);
-    }
+    this.storage.raw.transaction(() => {
+      this.storage.raw.prepare('UPDATE focus_sessions SET accumulated_seconds = ?, resumed_at = NULL, ended_at = ?, status = ? WHERE id = ?')
+        .run(finalAccumulated, now, status, current.id);
+      if (current.workspaceRunId) {
+        this.storage.raw.prepare('UPDATE workspace_runs SET status = ?, completed_at = ? WHERE id = ?')
+          .run(status, now, current.workspaceRunId);
+      }
+    })();
 
     if (completed) {
       this.onEvent('complete', `Goal complete. You showed up for ${current.taskTitle}.`);
@@ -220,7 +233,10 @@ export class FocusService {
       deltaSeconds = Math.min(15, wallDelta);
     }
 
-    this.lastTickMonotonicMs = nowMonotonic;
+    // Keep fractional time between periodic checkpoints instead of dropping up to a second each tick.
+    this.lastTickMonotonicMs = this.lastTickMonotonicMs !== null && nowMonotonic - this.lastTickMonotonicMs <= 30_000
+      ? this.lastTickMonotonicMs + deltaSeconds * 1000
+      : nowMonotonic;
     return deltaSeconds;
   }
 

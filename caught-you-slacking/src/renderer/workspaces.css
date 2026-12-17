@@ -1,0 +1,104 @@
+.page-content.workbench {
+  max-width: 1150px;
+  color: var(--ink);
+  line-height: 1.5;
+  font-size: calc(14px * var(--cys-text-scale, 1));
+  overflow-wrap: anywhere;
+}
+.workbench :is(h1,h2,p) { margin: 0; }
+.workbench h1 { letter-spacing: -.035em; font-size: 2.05em; line-height: 1.15; }
+.workbench h2 { font-size: 1.22em; line-height: 1.3; letter-spacing: -.02em; }
+.workbench :is(small,p) { display: block; font-size: .93em; color: var(--muted); margin-top: 4px; }
+.workbench .ws-fields { border: none; margin: 0; min-width: 0; padding: 0; }
+.workbench .ws-grow { min-width: 0; flex: 1 1 10em; }
+.workbench :is(.ws-item,.ws-head,.ws-actions,.ws-start,.ws-alert) {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.workbench .ws-head { margin-bottom: 20px; gap: 16px; }
+.workbench .ws-active .ws-head { margin: 0; }
+.workbench .ws-sheet, .workbench .ws-active {
+  padding: clamp(18px, 2.2vw, 30px);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: var(--paper);
+  margin-bottom: 16px;
+}
+.workbench .ws-active {
+  background: color-mix(in srgb, var(--orange) 7%, var(--paper));
+  border-inline-start: 3px solid var(--orange);
+}
+.workbench .ws-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: clamp(28px, 4.3vw, 70px);
+}
+.workbench .ws-pair { display: flex; gap: 14px; }
+.workbench .ws-pair label { flex: 1; min-width: 0; }
+.workbench label:not(.ws-item) { display: grid; gap: 6px; font-weight: 600; font-size: .95em; margin-top: 14px; }
+.workbench label > span svg { vertical-align: -2px; margin-inline-end: 4px; }
+.workbench :is(select,input:not([type="checkbox"])) {
+  font: inherit;
+  font-weight: 400;
+  color: var(--ink);
+  background: var(--paper);
+  box-sizing: border-box;
+  border: 1px solid color-mix(in srgb, var(--line), var(--ink) 21%);
+  border-radius: 8px;
+  padding: 8px 10px;
+  min-height: 38px;
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
+.workbench label :is(select,input:not([type="checkbox"])) { width: 100%; }
+.workbench .ws-head select.ws-picker { font-weight: 600; max-width: min(100%, 310px); }
+.workbench input[type="checkbox"] { accent-color: var(--orange); }
+.workbench .button { font-size: .91em; font-weight: 600; padding: 8px 13px; min-height: 36px; height: auto; white-space: normal; }
+.workbench :is(.ws-item,.ws-alert) > button:not(.button) {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  color: var(--muted);
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+}
+.workbench .ws-item {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: .96em;
+}
+.workbench .ws-item small { margin: 2px 0 0; }
+.workbench .ws-item > svg { color: var(--muted); }
+.workbench .ws-item .button { padding: 5px 10px; }
+.workbench .ws-actions { margin-top: 16px; gap: 8px; }
+.workbench .ws-start {
+  margin-top: 22px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  gap: 10px;
+}
+.workbench .ws-feedback, .workbench .ws-alert {
+  padding: 9px 14px;
+  margin: 12px 0;
+  background: color-mix(in srgb, var(--green) 14%, var(--paper));
+  color: var(--ink);
+  border-radius: 8px;
+}
+.workbench .ws-alert { background: color-mix(in srgb, var(--pink) 17%, var(--paper)); }
+.workbench .ws-alert button { margin-left: auto; }
+.workbench .ws-settings { border-bottom: 1px solid var(--line); }
+.workbench .ws-settings[open] { padding-bottom: 22px; }
+.workbench summary { font-weight: 600; cursor: pointer; padding: 15px 4px; }
+.workbench .ws-restore { padding: 15px; border-radius: 12px; background: var(--paper); }
+.workbench .ws-detail { font-size: .95em; margin: 2px 0; white-space: pre-wrap; }
+.workbench :is(button,select,input,summary):focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+.workbench :is(button,summary):hover:enabled { filter: brightness(1.08); }
+@media (max-width: 990px) {
+  .workbench .ws-columns { grid-template-columns: minmax(0, 1fr); }
+  .workbench .ws-start .ws-grow { flex-basis: calc(100% - 90px); }
+}

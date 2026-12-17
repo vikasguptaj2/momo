@@ -1,0 +1,9 @@
+project_id = "caught-you-slacking"
+
+[auth.email]
+enable_confirmations = true
+
+[functions.scout-avatar]
+# The handler verifies each bearer with Auth before handling an asset, including
+# asymmetric tokens unsupported by the legacy gateway verifier.
+verify_jwt = false

@@ -1,0 +1,85 @@
+.account-gate {
+  box-sizing: border-box;
+  display: grid;
+  min-height: 100vh;
+  place-items: center;
+  padding: 40px 6vw;
+  font: 15px/1.55 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  color: #203a32;
+  background: #f7f9f5;
+  color-scheme: light;
+}
+.account-welcome {
+  display: grid;
+  align-items: center;
+  width: min(880px, 100%);
+  grid-template-columns: 1fr minmax(320px, 390px);
+  gap: clamp(40px, 7vw, 120px);
+}
+.account-greeting { text-align: center; }
+.account-greeting svg { margin: auto; }
+.account-gate { height:100dvh; overflow:auto; }
+.account-gate .account-greeting .little-scout :is(.blink,.wag,.scout-head) { animation-iteration-count:2; }
+.scout-setup select { display:block; min-width:0; width:100%; border:1px solid #879d90; border-radius:10px; padding:11px; font:inherit; font-weight:400; background:white; color:inherit; }
+.setup-options { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin:10px 0 16px; }
+.setup-options label { min-width:0; }
+.scout-setup label.setup-toggle { display:flex; align-items:start; gap:10px; cursor:pointer; padding:5px 0; font-weight:400; }
+.scout-setup .setup-toggle input { width:17px; height:17px; accent-color:#35644e; flex:none; }
+.scout-setup small { font-size:14px; color:#475f54; }
+.account-greeting h1 {
+  color: inherit;
+  margin: 20px auto 10px;
+  font: 650 42px/1.1 "Segoe UI Variable", "Segoe UI", sans-serif;
+  letter-spacing: -1.5px;
+}
+.account-greeting p { max-width: 310px; margin: 0 auto; font-size: 17px; color: #475f54; }
+.account-access { overflow-wrap: anywhere; }
+.account-access h2 { margin: 0 0 22px; color: #203a32; font-size: 25px; line-height: 1.2; letter-spacing: -.55px; }
+.account-access p { margin: 10px 0; color: #475f54; }
+.account-access form { display: grid; gap: 14px; }
+.account-access label { display: grid; gap: 5px; color: inherit; font-size: 14px; font-weight: 600; }
+.account-access input {
+  border-radius: 10px;
+  border: 1px solid #879d90;
+  padding: 12px;
+  font: inherit;
+  font-weight: 400;
+  background: white;
+  width: 100%;
+  color: #203a32;
+}
+.account-gate .account-submit, .account-settings .account-submit {
+  background: #35644e;
+  color: #fff;
+  border: 0;
+  padding: 12px 20px;
+  border-radius: 10px;
+  font-size: 15px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.account-gate .account-submit:hover, .account-settings .account-submit:hover { background: #254c3a; }
+.account-gate .account-link, .account-gate summary {
+  cursor: pointer;
+  padding: 5px 0;
+  background: transparent;
+  border: 0;
+  color: #35644e;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.account-access .account-privacy { display: flex; gap: 8px; align-items: start; font-size: 13px; margin-top: 22px; }
+.account-privacy svg { flex: none; }
+.account-gate :focus-visible, .account-settings button:focus-visible { outline: 3px solid #407b68; outline-offset: 4px; }
+.account-access [role="status"] { padding: 12px; border-radius: 10px; background: #e2efe4; color: #203a32; }
+.account-access [role="alert"] { color: #982c25; }
+.account-settings { display: flex; flex-wrap: wrap; gap: 20px; align-items: center; justify-content: space-between; }
+.account-settings > div { flex: 1 1 230px; overflow-wrap: anywhere; }
+.account-settings h3 { margin: 0; font-size: 16px; }
+.account-settings p { margin: 6px 0 0; font-size: 14px; line-height: 1.55; }
+@media (max-width: 760px) {
+  .account-welcome { grid-template-columns: minmax(0, 390px); justify-content: center; }
+  .account-gate { padding: 28px 22px; }
+  .account-greeting h1 { font-size: 32px; }
+}

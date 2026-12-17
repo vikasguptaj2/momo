@@ -4,13 +4,15 @@
 
 CaughtYouSlacking is a Windows-first desktop application for developers, students, freelancers and remote workers. Scout helps users plan meaningful work, prepare repeatable workspaces, stay accountable during focus sessions, recover from interruptions and recognize progress.
 
-The current P0 release is deterministic and AI-free. Scout's interactions use user preferences, explicit check-ins, application events and authored conversation flows. No LLM is required or bundled.
+The active Windows application is in [caught-you-slacking](caught-you-slacking/). The npm commands here delegate to that directory. Use its source, dependencies and environment files. Start with the [Scout guide](caught-you-slacking/docs/SCOUT_DESKTOP.md), [account setup](caught-you-slacking/docs/ACCOUNTS.md) and [personal cloud deployment](caught-you-slacking/docs/PERSONAL_CLOUD.md).
+
+Scout can respond to text and Windows voice commands, prepare a workspace, set a reminder and resume interrupted work. Responses use local commands, approved memories and work context. No language model is required.
 
 ## Product loop
 
 **Plan a mission → Prepare a workspace → Work with Scout → Recover when distracted → Complete meaningful work → Reflect → Review progress.**
 
-## P0 capabilities
+## Desktop capabilities
 
 | System | Included functionality |
 |---|---|
@@ -37,7 +39,7 @@ The current P0 release is deterministic and AI-free. Scout's interactions use us
 - Long-idle time is reported separately after the configured idle threshold; foreground-application duration is not presented as proof of attention or output.
 - Scout's mood context comes from the user's own check-ins, not inferred psychological states.
 - Workspace launching opens only user-selected applications, folders and validated HTTPS documentation links. It does not execute arbitrary shell commands or close applications.
-- Personal data remains in the local SQLite database in P0. No cloud account or AI provider is required.
+- New installations require a verified Supabase account. Earlier device profiles remain accessible separately. Sync is opt-in for a limited set of work records.
 
 ## Technology
 
@@ -57,8 +59,10 @@ The current P0 release is deterministic and AI-free. Scout's interactions use us
 
 ## Development
 
+Configure the two public Supabase values in `caught-you-slacking/.env` before starting a fresh installation. Keep Cloudinary credentials in the Edge Function environment. On Windows the build compiles the speech helper with .NET Framework 4.8.
+
 ```powershell
-npm install
+npm run setup
 npm run dev
 ```
 
@@ -77,7 +81,7 @@ npm run native:publish
 npm run dist:win
 ```
 
-See `BUILD_VALIDATION.md` for the checks performed on this source bundle and the checks that still require a Windows development environment.
+Run `node caught-you-slacking/scripts/smoke-account.cjs --capture` after building for a disposable Windows test of account gating, migration, the desktop character and workspace focus. The test never connects to a hosted account.
 
 ## Product roadmap and module tracking
 
@@ -87,7 +91,7 @@ See `BUILD_VALIDATION.md` for the checks performed on this source bundle and the
 - `docs/P0_IMPLEMENTATION.md` — P0 requirements, behaviour rules and acceptance criteria.
 - `docs/WORKSPACE_LAUNCH.md` — Windows workspace launch design and security boundaries.
 
-P1 relationship progression, P2 advanced productivity integrations and P3 social/cloud/monetization features remain planned; they are not represented as completed P0 functionality.
+The milestone documents describe earlier builds. See the [Scout guide](caught-you-slacking/docs/SCOUT_DESKTOP.md) for current behavior and outstanding release checks.
 
 ## License
 

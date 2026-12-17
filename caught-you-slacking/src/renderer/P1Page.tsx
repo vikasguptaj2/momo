@@ -497,7 +497,7 @@ function JournalSection({ onStateUpdated }: { onStateUpdated: () => Promise<void
       <section className="panel">
         <div className="panel-heading">
           <div>
-            <div className="eyebrow">P1.2 · LOCAL MEMORY & JOURNAL</div>
+            <div className="eyebrow">LOCAL MEMORY & JOURNAL</div>
             <h3>Add a moment, note, or approved memory</h3>
           </div>
           <button
@@ -1815,7 +1815,7 @@ function BasecampSection({ state, onStateUpdated }: { state: P1State; onStateUpd
         <section className="panel">
           <div className="panel-heading">
             <div>
-              <div className="eyebrow">P1.5 · BASECAMP CAMPSITE DECORATOR</div>
+              <div className="eyebrow">BASECAMP CAMPSITE DECORATOR</div>
               <h3>Scout's campsite arrangement</h3>
               <p style={{ margin: '4px 0 0', fontSize: '12px', color: 'var(--muted)' }}>
                 Decorate Scout's camp with earned items. Click any placed item to move, nudge, or stow it.
@@ -2066,7 +2066,7 @@ function BasecampSection({ state, onStateUpdated }: { state: P1State; onStateUpd
         <section className="panel">
           <div className="panel-heading">
             <div>
-              <div className="eyebrow">P1.5 · EXPEDITION MAP</div>
+              <div className="eyebrow">EXPEDITION MAP</div>
               <h3>The Scout Adventure Path</h3>
               <p style={{ margin: '4px 0 0', fontSize: '12px', color: 'var(--muted)' }}>
                 Milestone camps and scenic landmarks unlocked sequentially as your relationship with Scout deepens.
@@ -2695,7 +2695,7 @@ function WeeklyReviewSection({ onStateUpdated }: { onStateUpdated: () => Promise
       <section className="p1-weekly-hero">
         <div className="p1-weekly-hero-header">
           <div>
-            <div className="eyebrow">P1.6 · 5-MINUTE WEEKLY REVIEW & NEXT-WEEK PLAN</div>
+            <div className="eyebrow">5-MINUTE WEEKLY REVIEW & NEXT-WEEK PLAN</div>
             <h2 style={{ margin: '4px 0 6px', fontSize: '22px', color: '#fce4a6' }}>
               Progress without judgment.
             </h2>
@@ -3725,18 +3725,11 @@ function WeeklyReviewSection({ onStateUpdated }: { onStateUpdated: () => Promise
   );
 }
 
-export default function P1Page() {
+export function P1Page() {
   const [state, setState] = useState<P1State | null>(null);
-  const [tab, setTab] = useState<'relationship' | 'journal' | 'rituals' | 'adventure' | 'review' | 'accessibility' | 'dialogues'>('relationship');
+  const [tab, setTab] = useState<'relationship' | 'journal' | 'rituals' | 'adventure' | 'review' | 'accessibility' | 'dialogues'>('journal');
   const [error, setError] = useState('');
-  const [voiceCapability, setVoiceCapability] = useState(() => {
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      const voices = window.speechSynthesis.getVoices?.() || [];
-      const localCount = voices.filter(v => v.localService).length;
-      return evaluateVoiceCapability(true, localCount);
-    }
-    return evaluateVoiceCapability(false, 0);
-  });
+
 
   const load = async () => {
     try {
@@ -3749,15 +3742,6 @@ export default function P1Page() {
 
   useEffect(() => {
     void load();
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      const updateVoices = () => {
-        const voices = window.speechSynthesis.getVoices?.() || [];
-        const localCount = voices.filter(v => v.localService).length;
-        setVoiceCapability(evaluateVoiceCapability(true, localCount));
-      };
-      updateVoices();
-      window.speechSynthesis.onvoiceschanged = updateVoices;
-    }
   }, []);
 
   const act = async (fn: () => Promise<unknown>) => {
@@ -3769,7 +3753,7 @@ export default function P1Page() {
     }
   };
 
-  if (!state) return <div className="page-content"><section className="panel">{error || 'Preparing Scout’s P1 features…'}</section></div>;
+  if (!state) return <div className="page-content"><section className="panel">{error || 'Opening your journal…'}</section></div>;
 
   const pref = (key: string) => state.preferences[key];
   const savePref = (key: string, value: unknown) => {
@@ -3831,9 +3815,8 @@ export default function P1Page() {
   return (
     <div className="page-content p1-page">
       <div className="page-heading">
-        <div className="eyebrow">P1 · SCOUT GROWS WITH YOU</div>
-        <h1>A companion with continuity.</h1>
-        <p>Scout remembers what you choose to save, shares your rituals and celebrates real progress. Everything stays on this device. No AI or cloud service.</p>
+        <h1>Journal & preferences</h1>
+        <p>Choose which memories Scout can mention, review your week or change how Scout responds.</p>
       </div>
 
       {error && <div className="error-banner">{error}</div>}
@@ -4078,13 +4061,6 @@ export default function P1Page() {
                 <i />
               </button>
             </div>
-            <div className="p1-toggle-row">
-              <span>Voice lines (reserved for local/system speech integration)</span>
-              <button className={`switch ${pref('voiceEnabled') ? 'on' : ''}`} onClick={() => void savePref('voiceEnabled', !pref('voiceEnabled'))}>
-                <i />
-              </button>
-            </div>
-            <p className="small-muted">Voice is a preference flag in this release; no voice engine is bundled or claimed to be active.</p>
 
             <div style={{ marginTop: '14px', borderTop: '1px solid rgba(255,255,255,0.06)', paddingTop: '12px' }}>
               <span style={{ fontSize: '11px', color: 'var(--muted)', display: 'block', marginBottom: '8px' }}>
@@ -4246,48 +4222,7 @@ export default function P1Page() {
             </div>
           </section>
 
-          <section className="panel" style={{ marginTop: '16px' }}>
-            <div className="eyebrow">VOICE & SPEECH INTEGRATION</div>
-            <h2>Local voice capability</h2>
-            <p>CaughtYouSlacking strictly prohibits cloud speech services and never accesses your microphone or records audio.</p>
 
-            <div style={{ padding: '12px 14px', borderRadius: '10px', background: '#11152d', border: '1px solid var(--line, #303653)', marginTop: '12px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px' }}>
-                <div>
-                  <strong style={{ display: 'block', fontSize: '13px', color: voiceCapability.available ? '#87c99e' : '#ffd477' }}>
-                    Engine: {voiceCapability.engineName}
-                  </strong>
-                  <span style={{ fontSize: '11px', color: 'var(--muted)', display: 'block', marginTop: '2px' }}>
-                    {voiceCapability.reason}
-                  </span>
-                </div>
-                <span className={`category-tag ${voiceCapability.available ? 'productive' : 'neutral'}`}>
-                  {voiceCapability.available ? 'Local Synthesizer Ready' : 'Engine Unavailable'}
-                </span>
-              </div>
-
-              <div className="p1-toggle-row" style={{ marginTop: '12px', borderTop: '1px solid rgba(255,255,255,0.06)', paddingTop: '12px' }}>
-                <span>Enable spoken voice lines</span>
-                <button
-                  className={`switch ${pref('voiceEnabled') && voiceCapability.available ? 'on' : ''}`}
-                  disabled={!voiceCapability.available}
-                  onClick={() => {
-                    if (voiceCapability.available) {
-                      void savePref('voiceEnabled', !pref('voiceEnabled'));
-                    }
-                  }}
-                  title={!voiceCapability.available ? 'Spoken voice requires a consented local offline synthesizer.' : 'Toggle spoken voice lines'}
-                >
-                  <i />
-                </button>
-              </div>
-              {!voiceCapability.available && (
-                <small style={{ color: 'var(--muted)', fontSize: '10px', display: 'block', marginTop: '4px' }}>
-                  Voice remains safely disabled because no offline local voice engine is present.
-                </small>
-              )}
-            </div>
-          </section>
 
           <section className="panel" style={{ marginTop: '16px' }}>
             <div className="eyebrow">ACCESSIBILITY & DISPLAY</div>

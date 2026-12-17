@@ -1,22 +1,34 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import WorkspacePage from './WorkspacePage.js';
-import P1Page from './P1Page.js';
-import P2Page from './P2Page.js';
-import { Workflow, Activity, ArrowUpRight, BarChart3, Check, CheckCircle2, ChevronRight, CircleHelp, Clock3, Coffee, Focus, Heart, Home, Monitor, MoreHorizontal, Pause, Play, Plus, Settings, ShieldCheck, Sparkles, PawPrint, Trophy, Trash2, X, Code2, UserRound, ListChecks, Download, Copy, AlertTriangle, Eye } from 'lucide-react';
+import { Today } from './Today.js';
+import { AccountSettings } from './Account.js';
+import type { WorkRequest } from '../shared/work.js';
+import { CalendarDays, PanelsTopLeft, MessagesSquare, ChartNoAxesCombined, Activity, ArrowUpRight, BarChart3, Check, CheckCircle2, ChevronRight, CircleHelp, Clock3, Coffee, Focus, Heart, Home, Monitor, MoreHorizontal, Pause, Play, Plus, Settings, ShieldCheck, Sparkles, PawPrint, Trophy, Trash2, X, Code2, UserRound, ListChecks, Download, Copy, AlertTriangle, Eye } from 'lucide-react';
 import type { AppCategory, AppRule, DashboardData, DailyReport, UserSettings, ReflectionOutcome, DeleteHistoryOptions, HistoryDeletionCategory } from '../shared/types.js';
-import { MissionsPage, OnboardingPage, ProfilePage, ScoutPage, RoutinesPage } from './P0Pages.js';
+import OnboardingPage from './OnboardingPage.js';
+import './desktop.css';
 import { AriaLiveRegion, announce, useKeyboardShortcuts, KeyboardShortcutsModal } from './accessibility.js';
 import { DEFAULT_DASHBOARD_LAYOUT, type DashboardWidgetId } from '../shared/customization_presets.js';
 import { applyThemePreferences } from './theme_preferences.js';
 
-type Page = 'overview' | 'missions' | 'routines' | 'focus' | 'workspaces' | 'scout' | 'activity' | 'reports' | 'apps' | 'profile' | 'settings' | 'p1' | 'p2';
-const NAV: Array<{ id: Page; label: string; icon: typeof Home }> = [
-  { id: 'overview', label: 'Overview', icon: Home }, { id: 'missions', label: 'Missions & projects', icon: CheckCircle2 }, { id: 'routines', label: 'Routines', icon: ListChecks },
-  { id: 'focus', label: 'Focus room', icon: Focus }, { id: 'workspaces', label: 'Workspaces', icon: Code2 },
-  { id: 'scout', label: 'Scout companion', icon: Heart }, { id: 'p1', label: 'Scout & memories', icon: Sparkles }, { id: 'p2', label: 'Advanced productivity', icon: Workflow }, { id: 'activity', label: 'Activity', icon: Activity },
-  { id: 'reports', label: 'Reports', icon: BarChart3 }, { id: 'apps', label: 'App rules', icon: Monitor },
-  { id: 'profile', label: 'Profile & check-in', icon: UserRound }, { id: 'settings', label: 'Settings', icon: Settings }
-];
+const WorkspacePage = React.lazy(() => import('./WorkspacePage.js').then(m => ({ default: m.WorkspacePage })));
+const P1Page = React.lazy(() => import('./P1Page.js').then(m => ({ default: m.P1Page })));
+const P2Page = React.lazy(() => import('./P2Page.js').then(m => ({ default: m.P2Page })));
+const MissionsPage = React.lazy(() => import('./P0Pages.js').then(m => ({ default: m.MissionsPage })));
+const RoutinesPage = React.lazy(() => import('./P0Pages.js').then(m => ({ default: m.RoutinesPage })));
+const ProfilePage = React.lazy(() => import('./P0Pages.js').then(m => ({ default: m.ProfilePage })));
+const ScoutPage = React.lazy(() => import('./P0Pages.js').then(m => ({ default: m.ScoutPage })));
+
+const NAV = [
+  { id: 'overview', label: 'Today', icon: Home, pages: [['overview','Today'],['focus','Focus session']] },
+  { id: 'scout', label: 'Scout', icon: MessagesSquare, pages: [['scout','Chat & voice'],['p1','Journal & preferences'],['checkin','Check in']] },
+  { id: 'workspaces', label: 'Workspaces', icon: PanelsTopLeft, pages: [['workspaces','My workspaces'],['workspace','Applications'],['protection','Focus protection']] },
+  { id: 'missions', label: 'Projects', icon: ListChecks, pages: [['missions','Projects']] },
+  { id: 'calendar', label: 'Planner', icon: CalendarDays, pages: [['calendar','Calendar'],['routines','Routines'],['automation','Reminders & automation']] },
+  { id: 'reports', label: 'Insights', icon: ChartNoAxesCombined, pages: [['reports','Daily report'],['activity','Activity'],['analytics','Trends & export'],['widgets','My summary']] },
+  { id: 'settings', label: 'Settings', icon: Settings, pages: [['settings','Account & privacy'],['profile','Profile'],['customize','Appearance'],['apps','App rules'],['browser','Browser']] }
+] as const;
+type Page = typeof NAV[number]['pages'][number][0];
+function groupFor(page: string) { return NAV.find(item => item.pages.some(([id]) => id === page)); }
 const fmt = (seconds: number) => {
   const total = Math.max(0, Math.floor(seconds)); const h = Math.floor(total / 3600); const m = Math.floor((total % 3600) / 60); const s = total % 60;
   return h ? `${h}h ${String(m).padStart(2, '0')}m` : `${m}m ${String(s).padStart(2, '0')}s`;
@@ -27,6 +39,12 @@ const localDate = (value: Date) => `${value.getFullYear()}-${String(value.getMon
 
 export default function App() {
   const [page, setPage] = useState<Page>('overview');
+  const [work, setWork] = useState<{ request: WorkRequest; key: number }>({ request: {}, key: 0 });
+  const openWork = useCallback((request: WorkRequest) => {
+    setWork(old => ({ request, key: old.key + 1 }));
+    setPage('workspaces');
+    setError('');
+  }, []);
   const [data, setData] = useState<DashboardData | null>(null);
   const [settings, setSettings] = useState<UserSettings | null>(null);
   const [report, setReport] = useState<DailyReport | null>(null);
@@ -43,25 +61,22 @@ export default function App() {
         requestAnimationFrame(() => requestAnimationFrame(() => { void window.cys.markDiagnosticsInteractive(); }));
       }
       if (dashboard?.profile) {
-        if (!document.documentElement.dataset.focusMinutes) {
-          document.documentElement.dataset.focusMinutes = String(dashboard.profile.defaultFocusMinutes || 25);
-        }
-        if (!document.documentElement.dataset.breakMinutes) {
-          document.documentElement.dataset.breakMinutes = String(dashboard.profile.defaultBreakMinutes || 5);
-        }
+        document.documentElement.dataset.focusMinutes = String(dashboard.profile.defaultFocusMinutes);
+        document.documentElement.dataset.breakMinutes = String(dashboard.profile.defaultBreakMinutes);
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not load your local workspace.');
     }
   }, []);
-  const [latestCompanionEvent, setLatestCompanionEvent] = useState<import('../shared/types.js').CompanionEvent | null>(null);
   useEffect(() => {
     void refresh();
     const off1 = window.cys.onDashboardUpdated(() => void refresh());
     const off2 = window.cys.onMonitorStatus(() => void refresh());
-    const off3 = window.cys.onCompanionEvent(evt => setLatestCompanionEvent(evt));
+    const off3 = window.cys.onWorkRequest(openWork);
     const off4 = window.cys.onNavigate(target => {
-      if (NAV.some(item => item.id === target)) setPage(target as Page);
+      const next = target === 'p2' ? 'automation' : target;
+      if (next === 'workspaces') openWork({});
+      else if (groupFor(next)) setPage(next as Page);
     });
     const refreshWhenVisible = () => { if (document.visibilityState === 'visible') void refresh(); };
     const interval = window.setInterval(refreshWhenVisible, 15000);
@@ -75,13 +90,13 @@ export default function App() {
     const applyThemesAndA11y = async () => {
       try {
         const [p1State, p2State] = await Promise.all([
-          window.cys.p1GetState().catch(() => null),
-          window.cys.p2GetState().catch(() => null)
+          window.cys.scoutPreferences().catch(() => null),
+          window.cys.p2GetEffectiveCustomization().catch(() => null)
         ]);
         if (!alive) return;
 
-        const p1Prefs = p1State?.preferences || {};
-        const p2Config = p2State?.activeCustomization?.config;
+        const p1Prefs = p1State || {};
+        const p2Config = p2State?.effective;
         const root = document.documentElement;
 
         applyThemePreferences((p2Config ?? {}) as Record<string, unknown>, Boolean(p1Prefs.highContrast));
@@ -95,10 +110,7 @@ export default function App() {
         const scaleVal = typeof p1Prefs.textScale === 'number' ? Math.max(80, Math.min(140, p1Prefs.textScale)) : 100;
         root.style.setProperty('--cys-text-scale', String(scaleVal / 100));
 
-        if (p2Config) {
-          root.dataset.focusMinutes = String(p2Config.focusMinutes ?? 50);
-          root.dataset.breakMinutes = String(p2Config.breakMinutes ?? 10);
-        }
+
       } catch {
         /* fallback */
       }
@@ -133,12 +145,28 @@ export default function App() {
     const shouldTick = session?.status === 'running' || activeBreak?.status === 'running';
     setClockNow(Date.now());
     if (!shouldTick) return;
-    const id = window.setInterval(() => setClockNow(Date.now()), 1000);
-    return () => window.clearInterval(id);
+    let id: number | undefined;
+    const schedule = () => {
+      window.clearInterval(id);
+      if (document.hidden) return;
+      setClockNow(Date.now());
+      id = window.setInterval(() => setClockNow(Date.now()), 1000);
+    };
+    schedule();
+    document.addEventListener('visibilitychange', schedule);
+    return () => { window.clearInterval(id); document.removeEventListener('visibilitychange', schedule); };
   }, [session?.status, session?.resumedAt, activeBreak?.status, activeBreak?.resumedAt]);
   const currentElapsed = session ? session.accumulatedSeconds + (session.status === 'running' && session.resumedAt ? Math.max(0, Math.floor((clockNow - new Date(session.resumedAt).getTime()) / 1000)) : 0) : 0;
   const currentBreakElapsed = activeBreak ? activeBreak.accumulatedSeconds + (activeBreak.status === 'running' && activeBreak.resumedAt ? Math.max(0, Math.floor((clockNow - new Date(activeBreak.resumedAt).getTime()) / 1000)) : 0) : 0;
-  const onPage = (next: Page) => { setPage(next); setError(''); };
+  const onPage = (next: Page) => {
+    if (next === 'workspaces') return openWork({});
+    setPage(next);
+    setError('');
+  };
+  const group = groupFor(page) ?? NAV[0];
+  useEffect(() => {
+    document.getElementById('main-content')?.scrollTo(0, 0);
+  }, [page]);
 
   // Keyboard Shortcuts Hook
   useKeyboardShortcuts({
@@ -163,14 +191,14 @@ export default function App() {
         }
       }
     },
-    'Alt+1': (e) => { e.preventDefault(); onPage('overview'); announce('Navigated to Overview'); },
+    'Alt+1': (e) => { e.preventDefault(); onPage('overview'); announce('Navigated to Today'); },
     'Alt+2': (e) => { e.preventDefault(); onPage('missions'); announce('Navigated to Missions & Projects'); },
     'Alt+3': (e) => { e.preventDefault(); onPage('routines'); announce('Navigated to Routines'); },
     'Alt+4': (e) => { e.preventDefault(); onPage('focus'); announce('Navigated to Focus Room'); },
     'Alt+5': (e) => { e.preventDefault(); onPage('workspaces'); announce('Navigated to Workspaces'); },
     'Alt+6': (e) => { e.preventDefault(); onPage('scout'); announce('Navigated to Scout Companion'); },
     'Alt+7': (e) => { e.preventDefault(); onPage('p1'); announce('Navigated to Scout Memories & Basecamp'); },
-    'Alt+8': (e) => { e.preventDefault(); onPage('p2'); announce('Navigated to Advanced Productivity'); },
+    'Alt+8': (e) => { e.preventDefault(); onPage('automation'); announce('Navigated to Reminders'); },
     'Alt+9': (e) => { e.preventDefault(); onPage('activity'); announce('Navigated to Activity'); },
     'Alt+t': (e) => {
       e.preventDefault();
@@ -187,9 +215,24 @@ export default function App() {
       void window.cys.openCompanion();
       announce('Opened floating Scout companion window', 'polite');
     }
-  });
+  }, Boolean(settings?.onboardingCompleted));
 
+  if ((!data || !settings) && error) return <div className="loading-screen" role="alert">{error}<button onClick={() => void refresh()}>Retry</button></div>;
   if (!data || !settings) return <div className="loading-screen" role="status"><div className="brand-mark"><Sparkles size={22}/></div><strong>Getting your space ready</strong><span>Opening your local workspace…</span></div>;
+
+  if (!settings.onboardingCompleted) return <OnboardingPage profile={data.profile} onComplete={async (draft, start) => {
+    const result = await window.cys.completeSetup(draft);
+    setSettings(result.settings);
+    if (draft?.workspacePreset) {
+      openWork({ presetId: draft.workspacePreset === 'coding' ? 'coding-workspace-default' : 'starter-' + draft.workspacePreset, taskId: result.taskId });
+    } else if (start && result.taskId && draft) {
+      await run(async () => {
+        await window.cys.startFocus({ taskId: result.taskId, taskTitle: draft.taskTitle.trim(), plannedMinutes: draft.taskMinutes });
+        setPage('focus');
+      });
+    }
+    await refresh();
+  }}/>;
 
   return <div className="app-shell">
     {/* Screen Reader Announcements Live Region */}
@@ -198,55 +241,18 @@ export default function App() {
     {/* Accessible Skip Link for Keyboard Navigation */}
     <a href="#main-content" className="skip-link">Skip to main content</a>
 
-    <aside className="sidebar" aria-label="Primary sidebar navigation">
-      <div className="brand-lockup"><div className="brand-mark"><PawPrint size={19}/></div><div><strong>CaughtYou</strong><span>SLACKING</span></div></div>
-      <div className="workspace-pill"><div className="avatar-small">V</div><div><strong>My workspace</strong><span>Personal space</span></div><MoreHorizontal size={17}/></div>
-      <div className="nav-label">WORKSPACE</div>
-      <nav className="main-nav" aria-label="Main Navigation">{NAV.map(item => <button key={item.id} className={`nav-item ${page === item.id ? 'active' : ''}`} onClick={() => onPage(item.id)} aria-current={page === item.id ? 'page' : undefined}><item.icon size={17} aria-hidden="true"/><span>{item.label}</span>{item.id === 'apps' && <span className="nav-count">{data.rules.length}</span>}</button>)}</nav>
-      <div className="sidebar-bottom">
-        <div className="mini-companion" onClick={() => void window.cys.openCompanion()} style={{ cursor: 'pointer' }} title="Click to open floating Scout" role="button" tabIndex={0} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); void window.cys.openCompanion(); } }} aria-label="Open floating Scout companion">
-          <img
-            className="mini-mascot-image"
-            src={`./assets/scout-${latestCompanionEvent?.mood || 'happy'}.jpg`}
-            onError={e => { (e.currentTarget as HTMLImageElement).src = './assets/scout-happy.jpg'; }}
-            alt="Scout companion"
-          />
-          <div>
-            <strong>{latestCompanionEvent?.title || 'Scout is with you.'}</strong>
-            <span>{latestCompanionEvent?.message || 'One good step at a time.'}</span>
-          </div>
-          <Sparkles size={15}/>
-        </div>
-        <button className="profile-button" aria-label="Open profile settings" onClick={() => onPage('profile')}><div className="profile-avatar">V</div><div><strong>Your space</strong><span>Local profile</span></div><MoreHorizontal size={17}/></button>
-      </div>
+    <aside className="side-rail" aria-label="Primary sidebar navigation">
+      <div className="wordmark"><PawPrint size={21}/>CaughtYouSlacking</div>
+      <nav aria-label="Main navigation">{NAV.map(item => <button key={item.id} onClick={() => onPage(item.id)} aria-current={group.id === item.id ? 'page' : undefined}><item.icon size={19}/>{item.label}</button>)}</nav>
+      {(session || activeBreak) && <button className="side-timer" onClick={() => onPage('focus')}><Clock3 size={17}/>{activeBreak ? 'Break' : 'Focus'} {clock(activeBreak ? currentBreakElapsed : currentElapsed)}</button>}
+      <button className="side-name" onClick={() => onPage('profile')}><span>{data.profile.preferredName.trim().slice(0,1).toUpperCase() || <UserRound size={17}/>}</span>{data.profile.preferredName || 'Profile'}</button>
     </aside>
-
     <main id="main-content" className="main-area" tabIndex={-1}>
-      <header className="topbar">
-        <div className="crumb"><span>Workspace</span><ChevronRight size={14}/><strong>{NAV.find(x => x.id === page)?.label}</strong></div>
+      <header className="desk-head">
+        <strong>{group.label}</strong>
+        {page === 'overview' && <time>{new Intl.DateTimeFormat('en', { weekday:'long', month:'long', day:'numeric', timeZone:data.profile.timezone }).format(new Date())}</time>}
         <div className="top-actions">
-          <div className="tracking-control-wrap">
-            <div className={`tracking-pill ${data.trackingEnabled && data.monitorStatus === 'running' ? 'is-on' : ''}`} title={`Monitor status: ${data.monitorStatus}`} role="status">
-              <span className="status-badge-wrap">
-                {data.trackingEnabled && data.monitorStatus === 'running' ? <CheckCircle2 size={12} style={{ color: '#66a878' }} aria-hidden="true" /> : <Pause size={12} style={{ color: '#aaa69c' }} aria-hidden="true" />}
-                <span className="status-dot"/>
-                {trackingLabel(data)}
-              </span>
-            </div>
-            <button
-              className="tracking-toggle-btn"
-              onClick={() => void run(async () => {
-                const next = !data.trackingEnabled;
-                await window.cys.setTracking(next);
-                announce(next ? 'Activity tracking resumed' : 'Activity tracking paused', 'polite');
-              })}
-              disabled={busy}
-              aria-label={data.trackingEnabled ? 'Pause activity tracking' : 'Resume activity tracking'}
-              title={data.trackingEnabled ? 'Pause activity tracking' : 'Resume activity tracking'}
-            >
-              {data.trackingEnabled ? <><Pause size={12} aria-hidden="true"/> Pause</> : <><Play size={12} aria-hidden="true"/> Start</>}
-            </button>
-          </div>
+          {data.trackingEnabled && <button className="tracking-state" onClick={() => onPage('activity')}><Activity size={15}/>{trackingLabel(data)}</button>}
           <button
             className="icon-button"
             title="Keyboard shortcuts (?)"
@@ -255,50 +261,28 @@ export default function App() {
           >
             <CircleHelp size={17}/>
           </button>
-          <button className="icon-button" title="Open companion" aria-label="Open companion window" onClick={() => void run(() => window.cys.openCompanion())}><Heart size={17}/></button>
-          <div className="top-avatar" aria-label="User profile avatar">V</div>
+          <button className="show-pal" title="Open floating Scout (Alt+C)" onClick={() => void run(() => window.cys.openCompanion())}><PawPrint size={16}/> Desktop Scout</button>
         </div>
       </header>
       {error && <div className="error-banner" role="alert"><CircleHelp size={16}/><span>{error}</span><button onClick={() => setError('')} aria-label="Dismiss error"><X size={15}/></button></div>}
       {data.trackingEnabled && data.monitorStatus !== 'running' && <div className="error-banner" role="status"><CircleHelp size={16}/><span>{monitorLabel(data.monitorStatus)}</span></div>}
-      {page === 'overview' && <Overview data={data} session={session} elapsed={currentElapsed} busy={busy} onPage={onPage} run={run}/>}
+      {group.pages.length > 1 && page !== 'overview' && <nav className="desk-tabs" aria-label={group.label}>{group.pages.map(([id, label]) => <button key={id} onClick={() => onPage(id)} aria-current={id === page ? 'page' : undefined}>{label}</button>)}</nav>}
+      <React.Suspense fallback={<p className="page-content" role="status">Opening {group.label}…</p>}>
+      {(page === 'overview' || page === 'scout') && <Today data={data} elapsed={activeBreak ? currentBreakElapsed : currentElapsed} busy={busy} chatOnly={page === 'scout'} run={run} open={openWork} onPage={onPage}/>}
+      {page === 'widgets' && <Overview data={data} session={session} elapsed={currentElapsed} busy={busy} onPage={onPage} run={run}/>}
       {page === 'missions' && <MissionsPage/>}
       {page === 'routines' && <RoutinesPage activeSession={session} activeBreak={activeBreak} onNavigate={target => onPage(target)} />}
-      {page === 'scout' && <ScoutPage onNavigate={target => onPage(target)} />}
+      {page === 'checkin' && <ScoutPage onNavigate={target => onPage(target)} />}
       {page === 'p1' && <P1Page />}
-      {page === 'p2' && <P2Page />}
+      {(page === 'calendar' || page === 'automation' || page === 'analytics' || page === 'workspace' || page === 'protection' || page === 'browser' || page === 'customize') && <P2Page key={page} tab={page}/>}
       {page === 'profile' && <ProfilePage/>}
       {page === 'focus' && <FocusPage session={session} elapsed={currentElapsed} activeBreak={activeBreak} breakElapsed={currentBreakElapsed} busy={busy} run={run} today={data.today}/>}
-      {page === 'workspaces' && <WorkspacePage trackingEnabled={data.trackingEnabled} activeSession={session} onFocusRoom={() => onPage('focus')}/>}
+      {page === 'workspaces' && <WorkspacePage key={work.key} request={Object.values(work.request).some(Boolean) ? work.request : undefined} activeBreak={activeBreak} trackingEnabled={data.trackingEnabled} activeSession={session} onFocusRoom={() => onPage('focus')}/>}
       {page === 'activity' && <ActivityPage data={data} busy={busy} run={run} />}
       {page === 'reports' && <ReportsPage report={report} setReport={setReport}/>}
       {page === 'apps' && <AppsPage rules={data.rules} run={run}/>}
-      {page === 'settings' && <SettingsPage settings={settings} setSettings={setSettings} run={run} activeSession={session} activeBreak={activeBreak}/>}
-      {!settings.onboardingCompleted && (
-        <OnboardingPage
-          profile={data.profile}
-          onComplete={async opts => {
-            const next = await window.cys.updateSettings({
-              onboardingCompleted: true,
-              trackingEnabled: opts.enableTracking,
-              captureWindowTitles: opts.captureWindowTitles
-            });
-            setSettings(next);
-            if (opts.startFocus && opts.firstTask) {
-              await window.cys.startFocus({
-                taskId: opts.firstTask.id,
-                taskTitle: opts.firstTask.title,
-                plannedMinutes: opts.focusMinutes || 25
-              });
-              setPage('focus');
-            } else {
-              setPage('overview');
-            }
-            await refresh();
-          }}
-        />
-      )}
-      <footer className="app-footer"><span><ShieldCheck size={13}/> Your data stays on this device</span><span>MADE FOR SHOWING UP <b>✳</b></span></footer>
+      {page === 'settings' && <><div className="account-area"><AccountSettings/></div><SettingsPage settings={settings} setSettings={setSettings} run={run} activeSession={session} activeBreak={activeBreak}/></>}
+      </React.Suspense>
       <KeyboardShortcutsModal isOpen={showShortcuts} onClose={() => setShowShortcuts(false)} />
     </main>
   </div>;
@@ -382,6 +366,8 @@ function FocusPage({ session, elapsed, activeBreak, breakElapsed, busy, run, tod
     return () => { alive = false; };
   }, [minutes]);
 
+  const [step, setStep] = useState('');
+  const [stepSaved, setStepSaved] = useState(false);
   const [reflectionSessionId, setReflectionSessionId] = useState<string | null>(null);
   const [reflectionLinkedTaskId, setReflectionLinkedTaskId] = useState<string | null>(null);
   const [reflectionOutcome, setReflectionOutcome] = useState<ReflectionOutcome>('completed');
@@ -496,6 +482,15 @@ function FocusPage({ session, elapsed, activeBreak, breakElapsed, busy, run, tod
         </div>
       </section>
     )}
+    {session && <form className="leave-step" onSubmit={e => {
+      e.preventDefault();
+      void run(async () => {
+        await window.cys.createBreadcrumb({ taskId: session.taskId, sessionId: session.id, text: step.trim() });
+        setStepSaved(true);
+        setStep('');
+      });
+    }}><label htmlFor="next-action">Next step</label><input id="next-action" placeholder="Where should we pick up?" maxLength={500} value={step} onChange={e => {setStep(e.target.value); setStepSaved(false);}}/>
+      <button className="button button-dark" disabled={busy || !step.trim()}>Save</button>{stepSaved && <span role="status">Saved</span>}</form>}
     <div className="focus-room-layout"><section className="panel focus-room-main">{session ? <><div className="session-status"><span className="status-badge-wrap">{session.status === 'running' ? <Play size={13} style={{ color: '#87a98b' }} aria-hidden="true" /> : <Pause size={13} style={{ color: '#d39c65' }} aria-hidden="true" />}<span className={`status-badge ${session.status}`}/>{session.status === 'running' ? 'YOU ARE IN A FOCUS SESSION' : 'SESSION PAUSED'}</span></div><div className="focus-room-task">{session.taskTitle}</div><div className="big-timer">{clock(remaining)}</div><div className="timer-progress"><span style={{ width: `${Math.min(100, elapsed / (session.plannedMinutes * 60) * 100)}%` }}/></div><div className="timer-subline"><span>{fmt(elapsed)} elapsed</span><span>{session.plannedMinutes} min planned</span></div>{planReached && <div className="success-banner">Your planned focus block is complete. You can extend it or finish and reflect on your progress.</div>}<div className="focus-room-actions">{session.status === 'running' ? <button className="button button-dark" onClick={() => void run(async () => { await window.cys.pauseFocus(); announce('Focus session paused', 'polite'); })} disabled={busy}><Pause size={16}/> Pause session</button> : <button className="button button-dark" onClick={() => void run(async () => { await window.cys.resumeFocus(); announce('Focus session resumed', 'polite'); })} disabled={busy || Boolean(activeBreak)}><Play size={16}/> Resume session</button>}{planReached && session.status === 'running' && <button className="button button-light" onClick={() => void run(() => window.cys.extendFocus(10))} disabled={busy}>Add 10 minutes</button>}{session.status === 'running' && !activeBreak && <><button className="button button-light" onClick={() => void run(async () => { await window.cys.startBreak({ plannedMinutes: preferredBreakMinutes, kind: 'short' }); announce(`Started ${preferredBreakMinutes} minute break`, 'polite'); })} disabled={busy}>{preferredBreakMinutes} min break</button><button className="button button-light" onClick={() => void run(async () => { await window.cys.startBreak({ plannedMinutes: Math.min(90,preferredBreakMinutes*2), kind: 'long' }); announce(`Started ${Math.min(90, preferredBreakMinutes*2)} minute break`, 'polite'); })} disabled={busy}>{Math.min(90,preferredBreakMinutes*2)} min break</button></>}<button className="button button-light" onClick={finishSession} disabled={busy || Boolean(activeBreak)}><Check size={16}/> Complete & reflect</button><button className="button button-ghost" onClick={() => void run(async () => { await window.cys.endFocus(false); announce('Focus session ended early', 'polite'); })} disabled={busy || Boolean(activeBreak)}>End early</button></div></> : <><div className="empty-focus-art">✳</div>{activeBreak && <div className="success-banner">Finish your break before starting another focus session.</div>}<div className="eyebrow">MAKE A LITTLE SPACE FOR YOURSELF</div><h2>What would you like to focus on?</h2><p>Pick a task. Set a time. We'll be right here with you.</p><form className="focus-create-form" onSubmit={e => { e.preventDefault(); if (title.trim()) void run(async () => { const saved = await window.cys.createTask({ title: title.trim() }); await window.cys.startFocus({ taskId: saved.id, taskTitle: saved.title, plannedMinutes: minutes }); announce(`Focus session started for ${saved.title}`, 'polite'); setTitle(''); }); }}><label>YOUR INTENTION<input value={title} onChange={e => setTitle(e.target.value)} placeholder="e.g. Study data structures"/></label><label>SESSION LENGTH<select value={minutes} onChange={e => setMinutes(Number(e.target.value))}><option value={25}>25 minutes</option><option value={50}>50 minutes</option><option value={60}>60 minutes</option><option value={90}>90 minutes</option><option value={120}>120 minutes</option><option value={180}>180 minutes</option><option value={240}>240 minutes</option></select></label>{meetingWarning && (<div className="p2-callout" style={{ margin: '10px 0', borderLeft: '3px solid #f59e0b', background: 'rgba(245, 158, 11, 0.1)', padding: '10px', borderRadius: '4px' }}><div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#b45309' }}><AlertTriangle size={16} /><strong>Meeting Conflict Ahead</strong></div><p style={{ margin: '4px 0', fontSize: '13px' }}>{meetingWarning.warningMessage}</p>{(meetingWarning.safeFocusMinutes ?? 0) > 0 && (<button type="button" className="button button-light" style={{ marginTop: '6px', fontSize: '12px', padding: '3px 8px' }} onClick={() => setMinutes(meetingWarning.safeFocusMinutes!)}>Adjust duration to {meetingWarning.safeFocusMinutes} min</button>)}</div>)}<button className="button button-dark" disabled={busy || !title.trim() || Boolean(activeBreak)}><Play size={16}/> Start focus session</button></form></>}</section><aside className="focus-side"><div className="panel focus-note"><div className="note-icon"><Heart size={19}/></div><div className="eyebrow">A SMALL REMINDER</div><h3>You don't have to do it all. Just the next thing.</h3><p>Progress isn't always loud. Sometimes it's just choosing to come back to what matters.</p></div><div className="panel focus-guidelines"><div className="eyebrow">YOUR FOCUS CHECKLIST</div>{['Know what you want to finish','Keep one task in front of you','Take a break when you need one','Celebrate showing up'].map((t,i)=><div key={t}><span>{String(i+1).padStart(2,'0')}</span>{t}</div>)}</div></aside></div>
     <section className="panel" style={{ marginTop: '16px' }}>
       <div className="panel-heading">
@@ -1010,7 +1005,7 @@ function SettingsPage({
 
       <section className="panel settings-panel">
         <div className="panel-heading">
-          <div><div className="eyebrow">P0.0 · READINESS & HEALTH</div><h3>System readiness & diagnostics</h3></div>
+          <div><div className="eyebrow">Readiness & health</div><h3>System readiness & diagnostics</h3></div>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}><button className="button button-light" onClick={() => void refreshDiagnostics()}><Monitor size={15}/> Refresh local status</button><button className="button button-light" onClick={() => void previewDiagnostics()}><Eye size={15}/> Preview bundle</button></div>
         </div>
         {diagMessage && <div className="success-banner">{diagMessage}</div>}

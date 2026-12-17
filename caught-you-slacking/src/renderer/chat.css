@@ -1,0 +1,24 @@
+.scout-chat { position:relative; min-width:0; color:var(--chat-ink,#203a32); font-size:calc(14px * var(--cys-text-scale,1)); }
+.scout-chat button,.scout-form input,.voice-settings select { font:inherit; color:inherit; }
+.scout-form { display:flex; gap:4px; background:var(--chat-paper,#fff); border-radius:18px; padding:7px; box-shadow:0 5px 25px #213d3620, inset 0 0 0 1px #35564422; align-items:center; }
+.scout-form:focus-within { outline:2px solid #42836c; outline-offset:1px; }
+.scout-form input { flex:1; min-width:0; border:0; background:none; padding:6px 4px 6px 12px; outline:none!important; }
+.scout-form input::placeholder {color:inherit; opacity:.76}
+.scout-chat button { background:none; border:0; cursor:pointer; }
+.scout-chat button:hover { background:#75a28b26; }
+.scout-form button,.scout-chat .chat-clear { width:36px; height:36px; border-radius:12px; display:grid; place-items:center; }
+.scout-chat button.chat-send { background:#285c47; color:white; }
+.scout-chat button.chat-send:disabled {background:#e1ece4; color:#53675c; opacity:1;cursor:default}
+.scout-chat button.mic-on { background:#b83239;color:white; }
+.scout-reply { position:relative; white-space:pre-line; line-height:1.55; overflow-wrap:anywhere; border-left:3px solid #599472; padding:10px 30px 10px 14px; margin:0 0 12px; border-radius:0 12px 12px 0; background:var(--chat-paper,#fff); max-height:180px; overflow:auto; }
+.scout-chat .chat-clear { position:absolute; top:0; right:0; width:28px; height:28px; }
+.scout-chat .chat-link { text-decoration:underline; font-weight:600; }
+.scout-choices { display:flex; gap:7px; margin-top:12px; flex-wrap:wrap; }
+.scout-choices button { font-size:.93em; font-weight:550; background:var(--chat-paper,#ffffffe6); padding:7px 12px; border:1px solid #49785d44; border-radius:18px; }
+.chat-note { font-size:.93em; margin:7px; line-height:1.4; }
+.voice-settings { padding:24px 0; color:var(--ink); }
+.voice-settings h2 { display:flex; gap:9px; align-items:center; margin:0; font-size:20px; }
+.voice-settings p { font-size:14px; color:var(--muted); max-width:74ch; line-height:1.6; }
+.voice-settings>div { display:flex; flex-wrap:wrap; align-items:center; gap:16px; font-size:14px; }
+.voice-settings label { display:flex; gap:8px; align-items:center; }
+.voice-settings select { background:var(--paper); padding:8px; max-width:200px; border:1px solid var(--line); border-radius:8px; }

@@ -10,7 +10,14 @@ export interface CloudConflict {
   revision: number;
   mutation: string;
   local: string;
+  localIssue?: string;
   remote: string;
+}
+
+export interface CloudBlockedRecord {
+  kind: string;
+  id: string;
+  reason: string;
 }
 
 export interface CloudStatus {
@@ -18,6 +25,7 @@ export interface CloudStatus {
   syncing: boolean;
   lastSync: string | null;
   pending: number;
+  blocked: CloudBlockedRecord[];
   conflicts: CloudConflict[];
   issue: string | null;
   avatar?: string | null;

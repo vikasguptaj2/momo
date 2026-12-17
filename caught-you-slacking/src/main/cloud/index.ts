@@ -47,7 +47,7 @@ export function registerCloud(db: Database.Database, account: CloudAccount, isMa
     const state = replica.state();
     return {
       enabled: Boolean(state.enabled), syncing: !!cycle, lastSync: state.last_sync,
-      pending: replica.pending(), conflicts: replica.conflicts(), issue
+      pending: replica.pending(), blocked: replica.blocked(), conflicts: replica.conflicts(), issue
     };
   }
 
@@ -111,6 +111,7 @@ export function registerCloud(db: Database.Database, account: CloudAccount, isMa
       }
     }
     if (command.type === 'resolve') replica.resolve(command);
+    if (command.type === 'sync' && replica.state().enabled) replica.retryBlocked();
     // A large initial outbox can span many requests. Report progress immediately
     // and keep Pause available while the network is busy.
     if (command.type !== 'status') void sync();

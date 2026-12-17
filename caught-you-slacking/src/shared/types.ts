@@ -1945,7 +1945,8 @@ export interface CysApi extends WorkAPI {
   scout(input: string): Promise<import('./scout.js').ScoutReply>;
   scoutPanel(expanded: boolean): Promise<void>;
   scoutPreferences(): Promise<Record<string, unknown>>;
-  voice(request: import('./scout.js').VoiceRequest): Promise<string>;
+  voice<R extends import('./scout.js').VoiceRequest>(request: R): Promise<import('./scout.js').VoiceResult<R>>;
+  onVoiceCancelled(callback: (id: string) => void): () => void;
   onWorkRequest(callback: (request: import('./work.js').WorkRequest) => void): () => void;
   p1GetState(): Promise<P1State>;
   p1SavePreference(key: string, value: unknown): Promise<P1State>;

@@ -32,7 +32,11 @@ Setup takes one screen. Choose a name, a first task and an optional starter work
 
 Ask “How long should I focus?” to compare your usual focus time with a suggestion based on completed sessions. The duration rule needs at least eight completed sessions and a difference of at least ten minutes from your default. Hiding the insight or disabling adaptation suppresses the suggestion. Asking leaves the setting unchanged.
 
-Open **Desktop Scout** with Alt+C. Click Scout to chat or drag the grip to reposition the character. **Scout → Chat & voice** has microphone, voice, speed and spoken reply controls. While chatting, tap the microphone or hold Alt+M. Listening ends after 20 seconds. Review the transcript and press Enter to send. Escape cancels voice input or stops speech. Spoken replies respect mute and quiet hours.
+Open **Desktop Scout** with Alt+C. Click Scout to chat or drag the grip to reposition the character. **Scout → Chat & voice** lists installed English recognition locales separately from the microphone and reply voice. Select Indian English (en-IN) if installed. If no compatible recognizer is installed, typing still works.
+
+Try “Add a task” first. Place the caret after the suggested command or select text to replace. Tap the microphone or hold Alt+M in the focused chat. Wait for the recording indicator before speaking. Release M or tap stop. Recording ends automatically after 20 seconds. Escape cancels input or stops speech. Check the result and use **Undo dictation** to return to the prior text. Long drafts stay editable. Shorten them to 500 characters or fewer and explicitly press Send or Enter. **Perk up** and the 4 key trigger a gesture only.
+
+“Focus for twenty minutes” and “Remind me in ten minutes to check my notes” work as commands. Number words in task names and notes stay intact. The two study-workspace aliases “Study workspace shuru karo” and “स्टडी वर्कस्पेस शुरू करो” follow the same review path as the English command. These are text-command examples. Windows English recognition has no guarantee of transcribing other languages correctly.
 
 Speech uses installed Windows English recognition and synthesis. Audio is processed locally in memory. The current conversation uses authored commands and context. It has no hosted language model. “Remember that I prefer quiet mornings” asks for approval before saving. Review, edit or remove entries in **Scout → Journal & preferences**. Only approved, mentionable entries can be recalled through chat.
 
@@ -46,13 +50,16 @@ Run these commands from the application directory.
 npm run typecheck
 npm test -- --maxWorkers=1
 npm run build
+powershell.exe -NoProfile -NonInteractive -File scripts/check-voice.ps1
 node scripts/smoke-account.cjs --capture
 node scripts/measure-startup-v2.mjs --hold-ms=60000
 ```
 
 The smoke test uses three temporary offline profiles and a timer-only workspace. It checks the account gate, an older database, an unfinished setup draft and the transition from a workspace into focus and back. The performance probe runs the core application with a disposable database, without the floating window, tray and browser bridge. Its results do not measure the complete companion or speech workload.
 
-### Local Windows checks on December 17, 2026
+See the [offline speech checks](OFFLINE_SPEECH.md) for the current behavior, test coverage and outstanding hardware measurements.
+
+### Earlier Windows baseline from December 17, 2026
 
 The production build and all three Electron scenarios passed on Windows x64. The full suite passed 737 tests across 56 files before the final setup screen change. The subsequent focused run passed 54 tests covering onboarding, Scout, imports and query performance. Windows recognition was checked with synthesized speech. No live microphone input or hosted user data was used.
 

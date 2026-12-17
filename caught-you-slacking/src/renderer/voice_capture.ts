@@ -1,50 +1,90 @@
-// Request the device only during an explicit recording. The provider accepts at
-// most 20 seconds of mono 16 kHz signed PCM. No audio file or recording history.
-export async function capture(signal: AbortSignal, finish: () => void) {
+import { PCM_LIMIT, PCM_RATE, RECORD_SECONDS } from '../shared/scout.js';
+import processorUrl from './scout-pcm.worklet.js?url&no-inline';
+
+// Open hardware only after the main process has reserved this operation and checked the recognizer.
+export async function capture(signal: AbortSignal, finish: () => void, failed: (message: string) => void) {
   const prefs = await window.cys.scoutPreferences();
   signal.throwIfAborted();
   const mic = String(prefs.microphone ?? '');
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: { channelCount: 1, deviceId: mic ? { exact: mic } : undefined }, video: false
   });
-  const stopTracks = () => stream.getTracks().forEach(track => track.stop());
-  if (signal.aborted) { stopTracks(); signal.throwIfAborted(); }
+  const tracks = stream.getAudioTracks();
   let context: AudioContext | undefined;
+  let source: MediaStreamAudioSourceNode | undefined;
+  let recorder: AudioWorkletNode | undefined;
   let timer: number | undefined;
-  const stop = () => {
-    stopTracks();
-    clearTimeout(timer);
-    if (context && context.state !== 'closed') void context.close();
+  let result: Uint8Array | undefined;
+  let waiting: ((data: Uint8Array) => void) | undefined;
+  let closed = false;
+  const interrupted = () => {
+    if (closed) return;
+    close();
+    failed('The microphone disconnected. Reconnect it or select another input in Scout.');
   };
-  signal.addEventListener('abort', stop, { once: true });
+  const releaseMic = () => {
+    for (const track of tracks) {
+      track.removeEventListener('ended', interrupted);
+      track.stop();
+    }
+  };
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    signal.removeEventListener('abort', close);
+    clearTimeout(timer);
+    releaseMic();
+    source?.disconnect();
+    recorder?.disconnect();
+    recorder?.port.close();
+    if (context && context.state !== 'closed') void context.close().catch(() => {});
+    waiting?.(new Uint8Array());
+  };
   try {
-    context = new AudioContext({ sampleRate: 16000 });
-    const source = context.createMediaStreamSource(stream);
-    const recorder = context.createScriptProcessor(2048, 1, 1);
-    const samples = new Int16Array(320000);
-    let offset = 0;
-    recorder.onaudioprocess = event => {
-      const pcm = event.inputBuffer.getChannelData(0);
-      for (const value of pcm) {
-        if (offset >= samples.length) break;
-        samples[offset++] = Math.max(-1, Math.min(1, value)) * 32767;
-      }
+    signal.throwIfAborted();
+    signal.addEventListener('abort', close, { once: true });
+    if (!tracks.length || tracks.some(track => track.readyState === 'ended')) throw new Error('No live input');
+    for (const track of tracks) track.addEventListener('ended', interrupted, { once: true });
+    context = new AudioContext({ sampleRate: PCM_RATE });
+    await context.audioWorklet.addModule(processorUrl);
+    signal.throwIfAborted();
+    source = context.createMediaStreamSource(stream);
+    recorder = new AudioWorkletNode(context, 'scout-pcm', {
+      channelCount: 1, channelCountMode: 'explicit', processorOptions: { maxSamples: PCM_LIMIT / 2 }
+    });
+    recorder.onprocessorerror = () => {
+      if (closed) return;
+      close();
+      failed('Audio processing stopped. Please try again.');
+    };
+    recorder.port.onmessage = ({ data }: MessageEvent<ArrayBuffer>) => {
+      if (closed) return;
+      result = new Uint8Array(data);
+      releaseMic();
+      if (waiting) waiting(result);
+      else finish();
     };
     source.connect(recorder);
-    recorder.connect(context.destination); // output buffer is silence
+    recorder.connect(context.destination);
     await context.resume();
     signal.throwIfAborted();
-    timer = window.setTimeout(finish, 20000);
-    return () => {
-      signal.removeEventListener('abort', stop);
-      recorder.disconnect();
-      source.disconnect();
-      stop();
-      if (!offset) throw new Error('No audio captured. Try holding the mic a little longer.');
-      return new Uint8Array(samples.buffer, 0, offset * 2);
+    timer = window.setTimeout(finish, RECORD_SECONDS * 1000);
+    return async () => {
+      clearTimeout(timer);
+      try {
+        const pcm = result ?? await new Promise<Uint8Array>(resolve => {
+          waiting = resolve;
+          recorder!.port.postMessage('finish');
+          releaseMic();
+          timer = window.setTimeout(() => resolve(new Uint8Array()), 2000);
+        });
+        signal.throwIfAborted();
+        if (!pcm.byteLength) throw new Error('No audio captured. Try holding the mic a little longer.');
+        return pcm;
+      } finally { close(); }
     };
   } catch (error) {
-    stop();
+    close();
     throw error;
   }
 }

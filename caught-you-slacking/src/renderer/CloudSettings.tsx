@@ -23,6 +23,10 @@ function Comparison({ conflict, choose, busy }: {
       {(['local', 'remote'] as const).map(source => {
         const current = source === 'local' ? local : remote;
         const label = source === 'local' ? 'This device' : 'Cloud';
+        if (source === 'local' && conflict.localIssue) return <div key={source}>
+          <strong>{label}</strong>
+          <p>{conflict.localIssue} Correct this record before keeping the local version, or use the cloud version to replace it.</p>
+        </div>;
         return <div key={source}>
           <strong>{label}</strong>
           {!current ? <p>Deleted</p> : <dl>{fields.map(field => <div key={field}>
@@ -94,6 +98,14 @@ export function CloudSettings() {
       </div>
     </div>
     {info?.issue && <p role="alert">{info.issue}</p>}
+    {info?.enabled && info.blocked.length > 0 && <div>
+      <h3>Some records need attention</h3>
+      <p>These changes are saved only on this device. Other changes can still sync.</p>
+      <ul>{info.blocked.map(({kind,id,reason}, i) =>
+        <li key={kind + id + i}><strong>{names[kind] ?? 'Record'}</strong> · {id} · {reason}</li>
+      )}</ul>
+      <p>Correct the original record or import a corrected copy from Trends &amp; export. Edits retry automatically. Choose Sync now to recheck pending changes.</p>
+    </div>}
     {info?.enabled && info.conflicts.length > 0 && <div>
       <h3>Review changes</h3>
       <p>These records changed on more than one device. Scout kept both versions for review.</p>

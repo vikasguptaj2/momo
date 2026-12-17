@@ -1,9 +1,11 @@
 .scout-chat { position:relative; min-width:0; color:var(--chat-ink,#203a32); font-size:calc(14px * var(--cys-text-scale,1)); }
-.scout-chat button,.scout-form input,.voice-settings select { font:inherit; color:inherit; }
+.scout-chat button,.scout-form textarea,.voice-settings select { font:inherit; color:inherit; }
 .scout-form { display:flex; gap:4px; background:var(--chat-paper,#fff); border-radius:18px; padding:7px; box-shadow:0 5px 25px #213d3620, inset 0 0 0 1px #35564422; align-items:center; }
 .scout-form:focus-within { outline:2px solid #42836c; outline-offset:1px; }
-.scout-form input { flex:1; min-width:0; border:0; background:none; padding:6px 4px 6px 12px; outline:none!important; }
-.scout-form input::placeholder {color:inherit; opacity:.76}
+.scout-form textarea { flex:1; min-width:0; width:100%; border:0; background:none; padding:6px 4px 6px 12px; outline:none!important; field-sizing:content; line-height:1.45; min-height:2.3em; max-height:8em; resize:none; user-select:text; }
+.scout-form textarea::placeholder {color:inherit; opacity:.76}
+.scout-form:has([aria-invalid="true"]) { outline:2px solid #b83239; }
+.chat-note button { margin-inline-start:6px; }
 .scout-chat button { background:none; border:0; cursor:pointer; }
 .scout-chat button:hover { background:#75a28b26; }
 .scout-form button,.scout-chat .chat-clear { width:36px; height:36px; border-radius:12px; display:grid; place-items:center; }

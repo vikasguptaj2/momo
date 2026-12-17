@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { MAX_EXTENDED_FOCUS_MINUTES } from '../../shared/focus_limits.js';
 import type Database from 'better-sqlite3';
 
 // Projection is explicit in both directions. Never infer which columns to upload from
@@ -34,7 +35,7 @@ const models = {
   }),
   focus_sessions: z.strictObject({
     task_id: uuid.nullable(), task_title: title, started_at: date, ended_at: date,
-    planned_minutes: z.int().positive().max(240), accumulated_seconds: z.int().nonnegative(),
+    planned_minutes: z.int().positive().max(MAX_EXTENDED_FOCUS_MINUTES), accumulated_seconds: z.int().nonnegative(),
     status: z.enum(['completed', 'cancelled'])
   }),
   breadcrumbs: z.strictObject({

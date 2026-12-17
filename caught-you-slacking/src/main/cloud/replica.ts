@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
-import type { CloudCommand, CloudConflict } from '../../shared/cloud.js';
+import type { CloudBlockedRecord, CloudCommand, CloudConflict } from '../../shared/cloud.js';
+import { MAX_EXTENDED_FOCUS_MINUTES } from '../../shared/focus_limits.js';
 import { key, kinds, readLocal, remoteRow, writeLocal, type Change, type Key } from './records.js';
 
 interface State { enabled: number; cursor: number; last_sync: string | null }
@@ -42,7 +43,7 @@ export class Replica {
           cursor INTEGER NOT NULL DEFAULT 0, last_sync TEXT
         );
         CREATE TABLE IF NOT EXISTS cloud_outbox (
-          kind TEXT NOT NULL, id TEXT NOT NULL, mutation TEXT NOT NULL, sent TEXT, PRIMARY KEY(kind,id)
+          kind TEXT NOT NULL, id TEXT NOT NULL, mutation TEXT NOT NULL, sent TEXT, invalid TEXT, PRIMARY KEY(kind,id)
         );
         CREATE TABLE IF NOT EXISTS cloud_versions (
           kind TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, conflict TEXT, PRIMARY KEY(kind,id)
@@ -53,6 +54,16 @@ export class Replica {
       if (!db.prepare('SELECT 1 FROM cloud_identity WHERE singleton=1 AND owner=?').get(owner)) {
         throw new Error('The local replica belongs to another account.');
       }
+      // Existing capture triggers update the mutation in place. Keep their
+      // pending and in-flight edits intact across this upgrade.
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('cloud_outbox') WHERE name='invalid'").get()) {
+        db.exec('ALTER TABLE cloud_outbox ADD COLUMN invalid TEXT');
+      }
+      db.exec(`CREATE TRIGGER IF NOT EXISTS cloud_retry_edited AFTER UPDATE OF mutation ON cloud_outbox
+        WHEN OLD.invalid IS NOT NULL
+        BEGIN
+          UPDATE cloud_outbox SET invalid=NULL WHERE kind=NEW.kind AND id=NEW.id;
+        END`);
     })();
   }
 
@@ -74,12 +85,41 @@ export class Replica {
     return (this.db.prepare('SELECT count(*) AS n FROM cloud_outbox').get() as { n: number }).n;
   }
 
+  blocked(): CloudBlockedRecord[] {
+    const rows = this.db.prepare(`SELECT o.kind,o.id,o.invalid AS reason FROM cloud_outbox o
+      LEFT JOIN cloud_versions v USING(kind,id)
+      WHERE o.invalid IS NOT NULL AND v.conflict IS NULL ORDER BY o.rowid LIMIT 20`).all() as CloudBlockedRecord[];
+    return rows.map(({kind,id,reason}) => ({kind, id: key.safeParse({kind,id}).success ? id : 'Invalid identifier', reason}));
+  }
+
+  retryBlocked() {
+    this.db.prepare('UPDATE cloud_outbox SET invalid=NULL WHERE invalid IS NOT NULL').run();
+  }
+
+  // Keep validation failures local to one edit. Database faults and remote
+  // validation errors must still stop the cycle, without moving the cursor.
+  private inspect({ kind, id }: Key) {
+    const parsed = key.safeParse({ kind, id });
+    if (!parsed.success) return { issue: 'This record needs a valid identifier.' };
+    try {
+      return { payload: readLocal(this.db, parsed.data) };
+    } catch (error) {
+      if (!(error instanceof z.ZodError)) throw error;
+      const field = error.issues[0]?.path[0];
+      // Never store or display the validator's message, which can contain work data.
+      const issue = field === 'planned_minutes' ? `Duration must be between 1 and ${MAX_EXTENDED_FOCUS_MINUTES} minutes.` :
+        typeof field === 'string' ? `Check the ${field.replaceAll('_',' ')} field.` : 'Check this record for unsupported values.';
+      return { issue };
+    }
+  }
+
   conflicts(): CloudConflict[] {
     const rows = this.db.prepare(`SELECT v.kind,v.id,v.revision,v.conflict,o.mutation
       FROM cloud_versions v JOIN cloud_outbox o USING(kind,id) WHERE conflict IS NOT NULL LIMIT 20`).all() as (Pending & { conflict: string })[];
-    return rows.map(({ kind, id, revision, conflict, mutation }) => ({
-      kind, id, revision, mutation, local: JSON.stringify(readLocal(this.db, key.parse({ kind, id }))), remote: conflict
-    }));
+    return rows.map(({ kind, id, revision, conflict, mutation }) => {
+      const local = this.inspect({kind,id});
+      return { kind, id, revision, mutation, local: JSON.stringify(local.payload ?? null), localIssue: local.issue, remote: conflict };
+    });
   }
 
   resolve(command: Extract<CloudCommand, {type: 'resolve'}>) {
@@ -88,6 +128,7 @@ export class Replica {
       const current = this.conflicts().find(item => item.kind === kind && item.id === id &&
         item.revision === revision && item.mutation === mutation);
       if (!current) throw new Error('The record changed. Review both versions again.');
+      if (use === 'local' && current.localIssue) throw new Error('Correct the local record before sharing it.');
       if (use === 'remote') {
         const record = remoteRow.parse({ owner: this.owner, kind, id, revision, mutation, payload: JSON.parse(current.remote) });
         this.apply(record);
@@ -112,7 +153,7 @@ export class Replica {
     let conflict: string | null = null;
     if (!pending) {
       this.apply(record);
-    } else if (pending.mutation === mutation || JSON.stringify(readLocal(this.db, record)) === JSON.stringify(payload)) {
+    } else if (pending.mutation === mutation || JSON.stringify(this.inspect(record).payload) === JSON.stringify(payload)) {
       this.db.prepare('DELETE FROM cloud_outbox WHERE kind=? AND id=?').run(kind,id);
     } else if (pending.sent === mutation) {
       // The cloud accepted a previous edit while another edit was being made.
@@ -162,11 +203,18 @@ export class Replica {
     for (let n = 0; n < 25; n++) {
       check();
       const job = this.db.prepare(`SELECT o.kind,o.id,o.mutation,coalesce(v.revision,0) AS revision
-        FROM cloud_outbox o LEFT JOIN cloud_versions v USING(kind,id) WHERE v.conflict IS NULL
+        FROM cloud_outbox o LEFT JOIN cloud_versions v USING(kind,id) WHERE v.conflict IS NULL AND o.invalid IS NULL
         ORDER BY o.rowid LIMIT 1`).get() as Pending | undefined;
       if (!job) break;
       const { kind, id, mutation, revision } = job;
-      const payload = readLocal(this.db, key.parse({ kind, id }));
+      more = n === 24;
+      const local = this.inspect(job);
+      if (local.payload === undefined) {
+        this.db.prepare('UPDATE cloud_outbox SET invalid=? WHERE kind=? AND id=? AND mutation=?')
+          .run(local.issue, kind, id, mutation);
+        continue;
+      }
+      const payload = local.payload;
       this.db.prepare('UPDATE cloud_outbox SET sent=? WHERE kind=? AND id=?').run(mutation,kind,id);
       const result = await transport.push({kind, id, mutation, revision, payload});
       check();
@@ -177,7 +225,6 @@ export class Replica {
       if (ack.kind !== kind || ack.id !== id || ack.mutation !== mutation || ack.revision <= revision ||
         JSON.stringify(payload) !== JSON.stringify(ack.payload)) throw new Error('Unexpected acknowledgement.');
       this.db.transaction(() => this.receive(ack))();
-      more = n === 24;
     }
     if (!more) this.db.prepare('UPDATE cloud_identity SET last_sync=?').run(new Date().toISOString());
     return more;

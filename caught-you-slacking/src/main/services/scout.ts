@@ -1,21 +1,48 @@
 import { z } from 'zod';
 import { breadcrumbInputSchema, startFocusSchema, taskInputSchema } from '../../shared/validation.js';
-import type { ScoutReply } from '../../shared/scout.js';
+import { SCOUT_MESSAGE_LIMIT, type ScoutReply } from '../../shared/scout.js';
+import { MAX_INITIAL_FOCUS_MINUTES } from '../../shared/focus_limits.js';
 import type { IpcServices } from '../ipc.js';
 import type { ReportsService } from './reports.js';
 
 type Services = Pick<IpcServices, 'productivity' | 'storage' | 'workspace' | 'companion' | 'focus' | 'breaks' | 'p1' | 'p2' | 'recovery'>;
-const command = z.string().trim().min(1).max(500);
+const command = z.string().trim().min(1).max(SCOUT_MESSAGE_LIMIT);
 const respond = (message: string, extra: Partial<ScoutReply> = {}): ScoutReply => ({ message, mood: 'happy', ...extra });
 const normal = (text: string) => text.trim().toLowerCase().replaceAll('’', "'").replace(/[.!?]+$/, '');
 const matchName = (text: string) => normal(text).replace(/^(?:my|the) /, '').replace(/ workspace$/, '');
+
+const small = 'zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen'.split(' ');
+const tens = 'twenty thirty forty fifty sixty seventy eighty ninety'.split(' ');
+
+// Only parse the amount captured by a duration rule. Never rewrite the draft or its arguments.
+function durationAmount(input: string): number | null {
+  const value = input.trim().toLowerCase();
+  if (/^\d+$/.test(value)) return Number(value);
+  const parts = value.match(/^(?:([a-z]+) thousand(?: |$))?(?:([a-z]+) hundred(?: |$))?(.*)$/);
+  if (!parts) return null;
+  const thousands = parts[1] ? small.indexOf(parts[1]) : 0;
+  const hundreds = parts[2] ? small.indexOf(parts[2]) : 0;
+  if (parts[1] && (thousands < 1 || thousands > 10)) return null;
+  if (parts[2] && (hundreds < 1 || hundreds > 9)) return null;
+  const base = thousands * 1000 + hundreds * 100;
+  if (!parts[3]) return base || null;
+  const rest = base ? parts[3].replace(/^and /, '') : parts[3];
+  const single = small.indexOf(rest);
+  if (single > 0) return base + single;
+  const pair = rest.match(/^([a-z]+)(?:[ -]([a-z]+))?$/);
+  if (!pair) return null;
+  const index = tens.indexOf(pair[1]!);
+  const ones = pair[2] ? small.indexOf(pair[2]) : 0;
+  if (index < 0 || (pair[2] && (ones < 1 || ones > 9))) return null;
+  return base + (index + 2) * 10 + ones;
+}
 
 export class ScoutService {
   constructor(private services: Services, private reports: Pick<ReportsService, 'generateDailyReport'>, private refresh: () => void) {}
 
   ask(value: unknown): ScoutReply {
     const parsed = command.safeParse(value);
-    if (!parsed.success) return respond('Use between 1 and 500 characters.');
+    if (!parsed.success) return respond('Use between 1 and ' + SCOUT_MESSAGE_LIMIT + ' characters.');
     const raw = parsed.data.replace(/^(?:(?:hey )?scout[,!]?\s+|please\s+|can you\s+)+/i, '').trim();
     const text = normal(raw);
     const { productivity: records, workspace, p1, p2, focus, breaks, recovery, companion, storage } = this.services;
@@ -66,9 +93,11 @@ export class ScoutService {
       const items = p1.listJournal({ onlyApprovedMemories: true, onlyMentionable: true, proposalStatus: 'approved', limit: 3 }).items;
       return respond(items.length ? 'You’ve let me remember these.\n' + items.map(item => '• ' + item.title).join('\n') : 'I have no memories you’ve approved for me to mention.', { page: 'p1' });
     }
-    const reminder = raw.match(/^remind me in (\d{1,5})\s*(minutes?|mins?|hours?|hrs?)(?: to (.+))?[.!?]?$/i);
+    const reminder = raw.match(/^remind me in (\d{1,5}\s*|[a-z][a-z -]*? )(minutes?|mins?|hours?|hrs?)(?: to (.+))?[.!?]?$/i);
     if (reminder) {
-      const minutes = Number(reminder[1]) * (/^h/i.test(reminder[2]!) ? 60 : 1);
+      const amount = durationAmount(reminder[1]!);
+      if (amount === null) return respond('Choose a single duration, such as ten minutes or two hours.');
+      const minutes = amount * (/^h/i.test(reminder[2]!) ? 60 : 1);
       if (minutes < 1 || minutes > 10080) return respond('Pick a time between one minute and seven days from now.');
       const message = reminder[3]?.trim() || 'Time for your check-in.';
       if (message.length > 300) return respond('Keep the reminder to 300 characters.');
@@ -89,14 +118,14 @@ export class ScoutService {
         'Focus for ' + minutes + ' minutes', recommendation ? 'Set focus duration to ' + minutes : 'Focus for 5 minutes'
       ] });
     }
-    const duration = text.match(/^(?:change|set) (?:my )?(?:default )?focus(?: duration| time)?(?: to)? (\d+)(?: minutes?| min)?$/);
+    if (/^(?:change|set) (?:my )?focus duration$/.test(text)) return respond('How many minutes?', { draft: 'Set focus duration to ' });
+    const duration = text.match(/^(?:change|set) (?:my )?(?:default )?focus(?: duration| time)?(?: to)? ([a-z\d -]+?)(?: minutes?| mins?)?$/);
     if (duration) {
-      const minutes = Number(duration[1]);
-      if (minutes < 5 || minutes > 240) return respond('Choose a default between 5 and 240 minutes.');
+      const minutes = durationAmount(duration[1]!);
+      if (minutes === null || minutes < 5 || minutes > MAX_INITIAL_FOCUS_MINUTES) return respond('Choose a default between 5 and ' + MAX_INITIAL_FOCUS_MINUTES + ' minutes.');
       records.saveProfile({ defaultFocusMinutes: minutes });
       return saved('Your next quick focus will be ' + minutes + ' minutes.', { page: 'profile' });
     }
-    if (/^(?:change|set) (?:my )?focus duration$/.test(text)) return respond('How many minutes?', { draft: 'Set focus duration to ' });
     if (/^(?:i'?m distracted|i am distracted|help me refocus|i lost focus)$/.test(text)) {
       return respond(session ? 'Let’s find a small way back to “' + session.taskTitle + '”. We can pause or give it one more minute.' : 'Let’s give one thing a few quiet minutes.', {
         mood: 'concerned', suggestions: rest ? ['Resume work'] : session ? [session.status === 'running' ? 'Pause focus' : 'Resume work', 'Take a break'] : ['Focus for 5 minutes', 'What should I work on?']
@@ -139,22 +168,25 @@ export class ScoutService {
       const lastNote = records.listBreadcrumbs(null, 1)[0];
       return saved(lastNote ? 'You left a next step. ' + lastNote.text : 'There’s no saved workspace to resume yet.', { page: 'workspaces' });
     }
-    const timer = text.match(/^(?:(?:start )?(?:a )?(?:quick )?focus(?: session| timer)?(?: for)?(?: (\d+) *(?:minutes?|mins?))?|start (?:a )?(\d+)[ -]minute (?:focus|timer)(?: session)?)$/);
+    const timer = text.match(/^(?:(?:start )?(?:a )?(?:quick )?focus(?: session| timer)?(?: (?:for )?(\d+ *|[a-z][a-z -]*? )(?:minutes?|mins?))?|start (?:a )?(\d+|[a-z][a-z -]*?)[ -]minute (?:focus|timer)(?: session)?)$/);
     if (timer) {
       if (session || rest) return respond('You already have a session open.', { page: 'focus', suggestions: ['Resume work'] });
-      const minutes = Number(timer[1] ?? timer[2] ?? profile.defaultFocusMinutes);
+      const amount = timer[1] ?? timer[2];
+      const minutes = amount === undefined ? profile.defaultFocusMinutes : durationAmount(amount);
       const input = startFocusSchema.safeParse({ taskId: primary?.taskId ?? null, taskTitle: primary?.title ?? 'Quick focus', plannedMinutes: minutes });
-      if (!input.success) return respond('Choose between 1 and 240 minutes.');
+      if (!input.success) return respond('Choose between 1 and ' + MAX_INITIAL_FOCUS_MINUTES + ' minutes.');
       companion.clearWorkspaceMode();
       const started = focus.start(input.data);
       void p2.triggerEventAutomations('focus_started', { sessionId: started.id, taskId: started.taskId });
       return saved('Started ' + minutes + ' minutes of focus on “' + started.taskTitle + '”.', { page: 'focus', mood: 'focused' });
     }
-    const launch = text.match(/^(?:start|open|prepare|launch) (.+)$/);
-    if (launch?.[1]) {
-      const name = matchName(launch[1]);
+    const launch = /^(?:study workspace shuru karo|स्टडी वर्कस्पेस शुरू करो।?)$/.test(text)
+      ? 'study workspace' : text.match(/^(?:start|open|prepare|launch) (.+)$/)?.[1];
+    if (launch) {
+      const name = matchName(launch);
       const presets = workspace.listPresets(false);
-      const project = name === 'project' ? session?.taskId && records.getTask(session.taskId)?.projectId || primary?.projectId : records.listProjects().find(p => normal(p.name) === name.replace(/ project$/, ''))?.id;
+      const project = name === 'project' ? session?.taskId && records.getTask(session.taskId)?.projectId || primary?.projectId :
+        launch.endsWith(' workspace') ? undefined : records.listProjects().find(p => normal(p.name) === name.replace(/ project$/, ''))?.id;
       const candidates = presets.filter(p => project ? p.projectId === project : name !== 'project' && (matchName(p.name) === name || p.kind?.replace('-', ' ') === name));
       const preset = candidates.length === 1 ? candidates[0] : undefined;
       if (!preset) return respond(candidates.length ? 'More than one workspace matches. Choose the one to prepare.' : 'I couldn’t match a saved workspace. Choose one or set it up first.', { page: 'workspaces' });

@@ -667,7 +667,7 @@ export class P1Service {
     const allowed = [
       'personality',
       'interactionFrequency',
-      'voiceName', 'voiceRate', 'microphone',
+      'voiceName', 'voiceRate', 'microphone', 'recognizerId',
       'progressionEnabled',
       'voiceEnabled',
       'reducedMotion',
@@ -706,7 +706,7 @@ export class P1Service {
     if (key === 'textScale' && (typeof value !== 'number' || !Number.isInteger(value) || value < 80 || value > 140)) {
       throw new Error('Text scale must be between 80 and 140.');
     }
-    if ((key === 'voiceName' || key === 'microphone') && (typeof value !== 'string' || value.length > 200 || /[\r\n]/.test(value))) {
+    if ((key === 'voiceName' || key === 'microphone' || key === 'recognizerId') && (typeof value !== 'string' || value.length > 200 || /[\r\n\0]/.test(value))) {
       throw new Error('Invalid voice device.');
     }
     if (key === 'voiceRate' && (typeof value !== 'number' || !Number.isInteger(value) || value < -5 || value > 5)) {

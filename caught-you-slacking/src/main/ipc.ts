@@ -1,4 +1,4 @@
-import { app, ipcMain as electronIpc, BrowserWindow, dialog, shell, screen } from 'electron';
+import { app, ipcMain as electronIpc, BrowserWindow, dialog, shell, screen, webContents } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { writeFile, copyFile, readFile, stat } from 'node:fs/promises';
@@ -63,14 +63,29 @@ export function registerIpc(services: IpcServices, broadcast: (channel: string, 
   const reports = new ReportsService(storage, focus, breaks, settings, () => productivity.getProfile());
   const refresh = () => broadcast('dashboard:updated');
   const scout = new ScoutService(services, reports, refresh);
-  const voice = new WindowsVoice(services);
+  const voice = new WindowsVoice(services, (owner, id) => {
+    const target = webContents.fromId(owner);
+    if (target && !target.isDestroyed() && trusted(target)) target.send('scout:cancelled', id);
+  });
+  const owners = new WeakSet<Electron.WebContents>();
+  const watchVoice = (sender: Electron.WebContents) => {
+    if (owners.has(sender)) return;
+    owners.add(sender);
+    const owner = sender.id;
+    const release = () => voice.reset(owner);
+    sender.once('destroyed', release);
+    sender.on('render-process-gone', release);
+    sender.on('did-start-navigation', details => {
+      if (details.isMainFrame && !details.isSameDocument) release();
+    });
+  };
   const showApp = () => {
     const main = BrowserWindow.getAllWindows().find(window => !companion.owns(window.webContents.id));
     if (main?.isMinimized()) main.restore();
     main?.show();
     main?.focus();
   };
-  app.once('before-quit', () => voice.cancel());
+  app.once('before-quit', () => voice.reset());
   const pendingMemory = new WeakMap<Electron.WebContents, { text: string; expires: number }>();
   ipcMain.handle('scout:remember', (event, text: unknown) => {
     const proposed = pendingMemory.get(event.sender);
@@ -83,14 +98,26 @@ export function registerIpc(services: IpcServices, broadcast: (channel: string, 
     const reply = scout.ask(input);
     if (reply.memory) pendingMemory.set(event.sender, { text: reply.memory, expires: Date.now() + 300000 });
     if (reply.work) {
+      // Opening the workspace page unmounts the main chat. Leave its recording
+      // and draft intact when the command came from floating Scout.
+      if (companion.owns(event.sender.id) && voice.busyInOtherWindow(event.sender.id)) {
+        return { message: 'Finish dictation in the main window, then send this again to review the workspace.',
+          mood: 'curious', draft: input };
+      }
       showApp();
       broadcast('work:open', reply.work);
     }
-    voice.offer(event.sender.id, reply.message);
+    if (!reply.memory && !reply.work && voice.offer(event.sender.id, reply.message)) {
+      watchVoice(event.sender);
+      reply.speak = true;
+    }
     return reply;
   });
   ipcMain.handle('scout:preferences', () => p1.getPreferences());
-  ipcMain.handle('scout:voice', (event, request: unknown) => voice.handle(event.sender.id, request));
+  ipcMain.handle('scout:voice', (event, request: unknown) => {
+    watchVoice(event.sender);
+    return voice.handle(event.sender.id, request);
+  });
   ipcMain.handle('scout:panel', (event, expanded: unknown) => {
     if (companion.owns(event.sender.id) && typeof expanded === 'boolean') companion.expand(expanded);
   });
@@ -135,7 +162,11 @@ export function registerIpc(services: IpcServices, broadcast: (channel: string, 
   ipcMain.handle('monitor:last-sample', () => monitor.getLastSample());
 
   ipcMain.handle('p1:get-state', () => p1.getState());
-  ipcMain.handle('p1:save-preference', (_event, key: unknown, value: unknown) => p1.savePreference(String(key), value));
+  ipcMain.handle('p1:save-preference', (_event, key: unknown, value: unknown) => {
+    const state = p1.savePreference(String(key), value);
+    if ((key === 'voiceEnabled' || key === 'soundVolume') && !value) voice.stopPlayback();
+    return state;
+  });
   ipcMain.handle('p1:add-journal', (_event, input: unknown) => p1.addJournal(input as P1JournalInput));
   ipcMain.handle('p1:update-journal', (_event, input: unknown) => p1.updateJournal(input as P1JournalUpdateInput));
   ipcMain.handle('p1:list-journal', (_event, options?: unknown) => p1.listJournal(options as P1JournalQueryOptions));
@@ -1001,7 +1032,10 @@ export function registerIpc(services: IpcServices, broadcast: (channel: string, 
   });
   ipcMain.handle('companion:open', () => companion.open());
   ipcMain.handle('companion:close', () => companion.close());
-  ipcMain.handle('companion:mute', (_event, minutes?: unknown) => companion.mute(typeof minutes === 'number' ? minutes : 60));
+  ipcMain.handle('companion:mute', (_event, minutes?: unknown) => {
+    voice.stopPlayback();
+    return companion.mute(typeof minutes === 'number' ? minutes : 60);
+  });
   ipcMain.handle('companion:unmute', () => companion.unmute());
   ipcMain.handle('companion:state', () => companion.getState());
   ipcMain.handle('app:navigate', (_event, page: unknown) => {
@@ -1083,7 +1117,7 @@ export function registerIpc(services: IpcServices, broadcast: (channel: string, 
     if (typeof gesture !== 'string') throw new Error('Invalid companion gesture.');
     companion.triggerGesture(gesture as any);
   });
-
+  return voice;
 }
 
 function moodMessage(mood: string, energy: number): string {

@@ -221,11 +221,11 @@ export function getGestureReaction(
     }
     case 'listen': {
       const messages: Record<ScoutPersonality, string> = {
-        supportive: 'Scout perks up an ear and listens attentively. Take your time. 👂',
-        concise: 'Listening. 👂',
-        curious: 'Scout leans in with interest. What is on your mind? 👂',
-        playful: 'Ears perked and ready! What is the scoop? 👂',
-        cheeky: 'All ears! What is the latest update, partner? 👂'
+        supportive: 'Scout perks up an ear.',
+        concise: 'Ears up!',
+        curious: 'Scout tilts his head.',
+        playful: 'Two ears at attention!',
+        cheeky: 'One ear up, one ear on break.'
       };
       return {
         message: messages[personality] || messages.supportive,

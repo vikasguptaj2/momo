@@ -46,7 +46,7 @@ button.side-timer { font-variant-numeric:tabular-nums; font-size:14px; color:var
 .day-talk h1 { font-size:clamp(2em,3vw,3.1em); line-height:1.11; letter-spacing:-.042em; font-weight:660; margin:0; overflow-wrap:anywhere; color:inherit; }
 .day-talk p { color:#34574b; font-size:1.12em; line-height:1.55; margin:12px 0 25px; overflow-wrap:anywhere; }
 .day-talk .scout-form { padding:9px; box-shadow:0 4px 12px #285c4712,0 1px 2px #285c4720; }
-.day-talk .scout-form input { font-size:1.08em; }
+.day-talk .scout-form textarea { font-size:1.08em; }
 .day .meadow .day-scout { position:absolute; right:8%; bottom:7%; width:clamp(190px,24%,290px); padding:0; border-radius:48%; }
 .day-scout .little-scout { width:100%; height:auto; }
 .day-columns { display:grid; grid-template-columns:1.08fr 1fr; gap:clamp(26px,4vw,65px); padding:36px 3px; align-items:start; }

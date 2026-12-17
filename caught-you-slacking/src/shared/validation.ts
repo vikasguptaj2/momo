@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { isValidIanaTimezone } from './schedule.js';
+import { MAX_INITIAL_FOCUS_MINUTES } from './focus_limits.js';
 
 export const taskInputSchema = z.object({
   title: z.string().trim().min(1).max(160), description: z.string().max(2000).optional(),
@@ -44,7 +45,7 @@ export const profileSchema = z.object({
   timezone: z.string().min(1).max(80).refine(isValidIanaTimezone, { message: 'Must be a valid IANA timezone name.' }),
   communicationStyle: z.enum(['gentle', 'direct', 'playful', 'quiet', 'supportive', 'concise']),
   interactionFrequency: z.enum(['low', 'normal', 'high', 'minimal', 'balanced', 'frequent']),
-  defaultFocusMinutes: z.number().int().min(5).max(240).optional().default(25),
+  defaultFocusMinutes: z.number().int().min(5).max(MAX_INITIAL_FOCUS_MINUTES).optional().default(25),
   defaultBreakMinutes: z.number().int().min(1).max(60).optional().default(5),
   preferredRhythm: z.enum(['pomodoro', 'ultradian', 'flow', 'custom']).optional().default('pomodoro')
 }).strict().refine(data => data.workStartTime !== data.workEndTime, {
@@ -94,7 +95,7 @@ export const reflectionUpdateSchema = z.object({
   markTaskComplete: z.boolean().optional()
 }).strict();
 export const recoveryResponseSchema = z.object({ action: z.enum(['restart', 'break', 'intentional', 'dismiss', 'snooze', 'replan']), appName: z.string().max(120).optional(), minutes: z.number().int().min(1).max(60).optional() }).strict();
-export const startFocusSchema = z.object({ taskId: z.string().uuid().nullable().optional(), taskTitle: z.string().trim().min(1).max(160), plannedMinutes: z.number().int().min(1).max(240), workspaceRunId: z.string().uuid().nullable().optional() }).strict();
+export const startFocusSchema = z.object({ taskId: z.string().uuid().nullable().optional(), taskTitle: z.string().trim().min(1).max(160), plannedMinutes: z.number().int().min(1).max(MAX_INITIAL_FOCUS_MINUTES), workspaceRunId: z.string().uuid().nullable().optional() }).strict();
 export const ruleInputSchema = z.object({ appName: z.string().trim().min(1).max(100), category: z.enum(['productive', 'distracting', 'unclassified']) }).strict();
 export const settingPatchSchema = z.object({ onboardingCompleted: z.boolean().optional(), trackingEnabled: z.boolean().optional(), captureWindowTitles: z.boolean().optional(), showCompanion: z.boolean().optional(), distractionThresholdSeconds: z.number().int().min(5).max(300).optional(), reminderCooldownSeconds: z.number().int().min(15).max(3600).optional(), idleThresholdSeconds: z.number().int().min(15).max(600).optional() }).strict();
 export const deleteHistoryCategorySchema = z.enum([
@@ -143,7 +144,7 @@ export const workspaceConfigSchema = z.object({
   templateDescription: z.string().max(500).optional(),
   isArchived: z.boolean().optional(),
   intentionTemplate: z.string().trim().min(1).max(160),
-  focusMinutes: z.number().int().min(5).max(240),
+  focusMinutes: z.number().int().min(5).max(MAX_INITIAL_FOCUS_MINUTES),
   breakMinutes: z.number().int().min(1).max(60),
   longBreakMinutes: z.number().int().min(1).max(60),
   longBreakEvery: z.number().int().min(2).max(8),
@@ -281,7 +282,7 @@ export const p2MissedRunPolicySchema = z.enum(['skip', 'ask', 'run_once', 'catch
 export const p2WorkflowActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('notify'), message: z.string().trim().min(1).max(300) }).strict(),
   z.object({ type: z.literal('open_mission_board') }).strict(),
-  z.object({ type: z.literal('focus'), taskTitle: z.string().trim().min(1).max(160), plannedMinutes: z.number().int().min(5).max(240) }).strict(),
+  z.object({ type: z.literal('focus'), taskTitle: z.string().trim().min(1).max(160), plannedMinutes: z.number().int().min(5).max(MAX_INITIAL_FOCUS_MINUTES) }).strict(),
   z.object({ type: z.literal('break'), plannedMinutes: z.number().int().min(1).max(60), kind: z.enum(['short', 'long']).optional() }).strict(),
   z.object({ type: z.literal('workspace'), presetId: z.string().trim().min(1).max(100) }).strict(),
   z.object({ type: z.literal('workspace_apps'), presetId: z.string().trim().min(1).max(100) }).strict(),
@@ -456,7 +457,7 @@ export const createCalendarFocusBlockSchema = z.object({
 }).strict();
 
 export const meetingOverlapCheckSchema = z.object({
-  plannedMinutes: z.number().int().min(1).max(240),
+  plannedMinutes: z.number().int().min(1).max(MAX_INITIAL_FOCUS_MINUTES),
   startAt: z.string().refine(val => !Number.isNaN(Date.parse(val)), { message: 'Invalid datetime format' }).optional(),
   bufferMinutes: z.number().int().min(0).max(60).optional().default(5)
 }).strict();

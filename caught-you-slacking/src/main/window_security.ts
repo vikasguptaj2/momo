@@ -15,7 +15,7 @@ function rendererUrls() {
   return ['index.html', 'companion.html'].map(file => pathToFileURL(join(__dirname, '../renderer', file)).href);
 }
 
-export function secureDesktopSession(profile: Session, unlocked: boolean) {
+export function secureDesktopSession(profile: Session, unlocked: boolean, canCapture: (owner: number) => boolean) {
   const trusted = new Set(rendererUrls());
   const ownsWindow = (contents: WebContents | null) =>
     Boolean(contents && !contents.isDestroyed() && contents.session === profile &&
@@ -44,7 +44,8 @@ export function secureDesktopSession(profile: Session, unlocked: boolean) {
   profile.setPermissionRequestHandler((contents, permission, respond, details) => {
     const audioOnly = permission === 'media' && 'mediaTypes' in details &&
       details.mediaTypes?.length === 1 && details.mediaTypes[0] === 'audio';
-    respond(unlocked && details.isMainFrame && ownsWindow(contents) && (permission === 'notifications' || audioOnly));
+    respond(unlocked && details.isMainFrame && ownsWindow(contents) &&
+      (permission === 'notifications' || audioOnly && canCapture(contents.id)));
   });
   return ownsWindow;
 }

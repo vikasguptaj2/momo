@@ -366,7 +366,7 @@ export function KeyboardShortcutsModal({
         { keys: ['1'], description: 'Gentle pet interaction with Scout' },
         { keys: ['2'], description: 'High-five celebration gesture' },
         { keys: ['3'], description: 'Stretch & breathe together' },
-        { keys: ['4'], description: 'Attentive listen & perk ears' },
+        { keys: ['4'], description: 'Perk up (gesture)' },
         { keys: ['Space'], description: 'Pet Scout when companion avatar is focused' }
       ]
     },

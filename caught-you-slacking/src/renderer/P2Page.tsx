@@ -3275,7 +3275,7 @@ function CustomizeTab({state,busy,act,setError}:{state:P2State;busy:boolean;act:
 
         {/* Audio & Voice */}
         <div className="wide" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <h4 style={{ margin: '8px 0' }}>Sound and voice</h4><button className="button button-ghost" onClick={resetSoundSection}>Reset sound</button>
+          <h4 style={{ margin: '8px 0' }}>Sound effects</h4><button className="button button-ghost" onClick={resetSoundSection}>Reset sound</button>
         </div>
         <label>Sound library
           <select value={soundLibrary} onChange={e => setSoundLibrary(e.target.value as SoundLibraryChoice)}>
@@ -3306,20 +3306,10 @@ function CustomizeTab({state,busy,act,setError}:{state:P2State;busy:boolean;act:
         <div className="wide p2-callout" style={{ background: 'var(--cys-card-subtle, rgba(255,255,255,0.02))' }}>
           <Mic size={16}/>
           <div>
-            <strong>Spoken Companion Feedback (Voice)</strong>
+            <strong>Scout voice settings</strong>
             <p style={{ margin: '4px 0 8px', fontSize: '12px', color: 'var(--muted)' }}>
-              Spoken feedback uses the local OS speech engine. CaughtYouSlacking never sends voice prompts to external cloud endpoints.
+              Choose a microphone, recognition language and spoken replies in Scout → Chat &amp; voice. Appearance profiles never enable spoken replies.
             </p>
-            <div style={{ display: 'flex', gap: '16px', alignItems: 'center' }}>
-              <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', cursor: 'pointer' }}>
-                <input type="checkbox" checked={voiceConsented} onChange={e => { setVoiceConsented(e.target.checked); if (!e.target.checked) setVoiceEnabled(false); }}/>
-                <span>I explicitly consent to local voice speech synthesis</span>
-              </label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '13px', cursor: voiceConsented ? 'pointer' : 'not-allowed', opacity: voiceConsented ? 1 : 0.6 }}>
-                <input type="checkbox" disabled={!voiceConsented} checked={voiceEnabled} onChange={e => setVoiceEnabled(e.target.checked)}/>
-                <span>Enable spoken voice cues</span>
-              </label>
-            </div>
           </div>
         </div>
 

@@ -38,6 +38,71 @@ describe('Scout local commands', () => {
   });
   afterEach(() => storage.close());
 
+  it.each([
+    ['Focus for twenty minutes', 20],
+    ['Start a twenty-five minute focus session', 25],
+    ['Start a thirty five-minute timer.', 35],
+    ['Focus for two hundred and forty minutes', 240],
+    ['Start focus for 20min', 20]
+  ] as const)('handles %s only on explicit submission', (command, minutes) => {
+    scout.ask(command);
+    expect(focus.current()?.plannedMinutes).toBe(minutes);
+  });
+
+  it('preserves words, punctuation and script outside a duration field', async () => {
+    const detail = 'Read chapter Twenty Two, then दस more!';
+    scout.ask('Add a task: ' + detail);
+    const task = records.listTasks()[0]!;
+    expect(task.title).toBe(detail);
+    expect(scout.ask('Remember ' + detail).memory).toBe(detail);
+    expect(journal.listJournal().items).toHaveLength(0);
+    scout.ask('Set my focus duration to one hundred and five minutes.');
+    expect(records.getProfile().defaultFocusMinutes).toBe(105);
+    scout.ask('Start focus');
+    expect(focus.current()?.plannedMinutes).toBe(105);
+    scout.ask('Next step: ' + detail);
+    expect(records.getLatestBreadcrumb(task.id)?.text).toBe(detail);
+    const message = 'Check my notes for ten minutes. ' + detail;
+    const execute = vi.fn(async () => 'delivered');
+    scout.ask('Remind me in ten minutes to ' + message);
+    await planner.runDueAutomations(execute, new Date(Date.now() + 9 * 60000));
+    expect(execute).not.toHaveBeenCalled();
+    await planner.runDueAutomations(execute, new Date(Date.now() + 11 * 60000));
+    expect(execute).toHaveBeenCalledWith({ type: 'notify', message });
+  });
+
+  it('routes exact study phrases to review without opening tools or starting a timer', () => {
+    records.createProject({ name: 'Study' });
+    const english = scout.ask('Start my study workspace').work;
+    expect(english?.presetId).toBe('starter-study');
+    for (const text of ['Study workspace shuru karo', 'स्टडी वर्कस्पेस शुरू करो', 'स्टडी वर्कस्पेस शुरू करो।']) {
+      expect(scout.ask(text).work).toEqual(english);
+    }
+    workspace.createPreset('study');
+    expect(scout.ask('Study workspace shuru karo').work).toBeUndefined();
+    expect(scout.ask('स्टडी वर्कस्पेस शुरू करो').page).toBe('workspaces');
+    expect(workspace.listRuns()).toHaveLength(0);
+    expect(focus.current()).toBeNull();
+  });
+
+  it('keeps ambiguous, incomplete and out-of-range requests inert', () => {
+    const previous = records.getProfile().defaultFocusMinutes;
+    for (const command of [
+      'Focus for', 'Focus for twenty thirty minutes', 'Focus for two hundred and forty one minutes',
+      'Start a five or ten minute timer', 'Focus for tenminutes', 'Focus for 1 and five minutes',
+      'Remind me in one hundred and minutes', 'Remind me in one hundred and sixty nine hours',
+      'Remind me in twelve or fifteen minutes to stand up', 'Set focus time to two hundred and forty one minutes',
+      'Set focus duration to one twenty', 'Study workspace shuru karo and open a folder',
+      'Don’t study workspace shuru karo', 'स्टडी वर्कस्पेस शुरू करो फिर कुछ और', 'Code workspace shuru karo'
+    ]) {
+      expect(scout.ask(command).work).toBeUndefined();
+      expect(focus.current()).toBeNull();
+    }
+    expect(records.getProfile().defaultFocusMinutes).toBe(previous);
+    expect(storage.raw.prepare('SELECT count(*) FROM p2_automations').pluck().get()).toBe(0);
+    expect(workspace.listRuns()).toHaveLength(0);
+  });
+
   it('uses one task and one timer through a distraction, break and return', () => {
     scout.ask('Add a task: Read chapter three');
     const task = records.listTasks()[0]!;

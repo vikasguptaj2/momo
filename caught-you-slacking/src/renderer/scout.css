@@ -15,6 +15,8 @@
 @keyframes scout-blink {0%,85%,89%,100%{transform:scaleY(1)}87%{transform:scaleY(.08)}}
 /* Settle after greeting the user. Keep the desktop character responsive to interaction. */
 .day-scout:not(:hover,:focus-visible) .little-scout :is(.blink,.wag,.scout-head),
+.account-gate .little-scout :is(.blink,.wag,.scout-head),
+.pop-event:not(:hover,:focus-within) .little-scout :is(.blink,.wag,.scout-head),
 .ws-sheet .little-scout :is(.blink,.wag,.scout-head),
 .ambient:not(:hover,:focus-within) .little-scout :is(.blink,.wag,.scout-head) { animation-iteration-count:2; }
 .little-scout[data-mood="resting"] .blink { animation:none; }

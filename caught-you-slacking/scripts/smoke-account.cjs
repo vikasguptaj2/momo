@@ -20,7 +20,7 @@ if (!process.versions.electron) {
     try {
       const env = { ...process.env, CYS_SMOKE_ROOT: profile, CYS_SMOKE_SCREENSHOTS: screenshots };
       for (const key of ['ELECTRON_RUN_AS_NODE', 'CYS_PERF_PROBE', 'CYS_DIAGNOSTICS_USER_DATA', 'ELECTRON_RENDERER_URL']) delete env[key];
-      const child = spawnSync(electron, [__filename, mode, '--user-data-dir=' + profile], {
+      const child = spawnSync(electron, [__filename, mode, '--user-data-dir=' + profile, '--disable-background-networking', '--no-proxy-server'], {
         cwd: project, windowsHide: true, env, timeout: 200000, encoding: 'utf8'
       });
       if (child.error) throw child.error;
@@ -45,6 +45,7 @@ if (!process.versions.electron) {
   assert.ok(!existsSync(sqlite) && !existsSync(join(profile, 'account.bin')));
   app.setPath('userData', profile);
   app.disableHardwareAcceleration();
+  const checkDictation = mode === 'local' && require('./smoke-dictation.cjs')(app);
   app.setPath('sessionData', profile);
   app.setAppLogsPath(profile);
   app.getAppPath = () => project;
@@ -68,6 +69,8 @@ if (!process.versions.electron) {
   app.on('browser-window-created', (_event, win) => {
     win.show = win.showInactive = win.focus = () => {};
     win.webContents.setBackgroundThrottling(false);
+    win.webContents.on('did-start-navigation', e => console.log('Navigation', e.url));
+    win.webContents.on('render-process-gone', (_event, details) => console.error('Renderer exited', details.reason));
     win.webContents.on('did-finish-load', () => console.log('Loaded', win.webContents.getURL()));
     win.webContents.on('console-message', details => {
       if (details.level === 'error') console.error('Renderer', details.message);
@@ -152,6 +155,7 @@ if (!process.versions.electron) {
       await waitFor(() => inScout("!!document.querySelector('.scout-form')"), 'Scout editor');
       assert.ok(scout.getBounds().width > 270);
       await capture(scout, 'chat');
+      const checkVoiceSettings = await checkDictation(evaluate, inScout, waitFor);
       await inScout("document.querySelector('[aria-label=Collapse]').click()");
       const reply = await ask('Add a task: Sketch the first draft');
       assert.match(reply.message, /Sketch the first draft/);
@@ -178,6 +182,7 @@ if (!process.versions.electron) {
       for (const name of ['Scout','Projects','Planner','Insights','Settings','Today']) {
         await evaluate(`Array.from(document.querySelectorAll('.side-rail nav button')).find(b=>b.textContent==='${name}').click()`);
         await waitFor(() => evaluate(`document.querySelector('.desk-head strong')?.textContent === '${name}' && !document.querySelector('.page-content[role=status]')`), name);
+        if (name === 'Scout') await checkVoiceSettings();
       }
       await capture(window, 'today');
       const Database = require('better-sqlite3');

@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Storage } from '../database/storage.js';
+import { FocusService } from '../services/focus.js';
+import { startFocusSchema } from '../../shared/validation.js';
 import { ProductivityService } from '../services/productivity.js';
 import { Replica, type Transport } from './replica.js';
 import { SupabaseTransport } from './transport.js';
@@ -41,6 +43,132 @@ afterEach(() => {
 });
 
 describe('Work replica', () => {
+  it.each([240, 250, 360])('delivers %i-minute history and the following task to a second device', async minutes => {
+    const a = device(), b = device(), server = new Server();
+    a.replica.enable(true);
+    b.replica.enable(true);
+    const focus = new FocusService(a.storage, vi.fn());
+    const input = { taskTitle: 'Reading', plannedMinutes: minutes };
+    expect(startFocusSchema.safeParse(input).success).toBe(minutes === 240);
+    if (minutes > 240) expect(() => focus.start(input)).toThrow('240');
+    const session = focus.start({ ...input, plannedMinutes: 240 });
+    for (let left = minutes - 240; left > 0; left -= 60) focus.extend(Math.min(60, left));
+    if (minutes === 360) expect(() => focus.extend(5)).toThrow('360');
+    expect(a.replica.pending()).toBe(0);
+    focus.end(minutes !== 250);
+    const task = a.service.createTask({ title: 'Read the next chapter' });
+    expect(a.replica.pending()).toBe(2);
+    await a.replica.cycle(server, signal);
+    await b.replica.cycle(server, signal);
+    expect(b.storage.raw.prepare('SELECT planned_minutes,status FROM focus_sessions WHERE id=?').get(session.id))
+      .toEqual({ planned_minutes: minutes, status: minutes === 250 ? 'cancelled' : 'completed' });
+    expect(b.service.getTask(task.id)?.title).toBe(task.title);
+    expect(a.replica.pending()).toBe(0);
+    expect(b.replica.pending()).toBe(0);
+  });
+
+  it('retains 361-minute history locally for review while sending subsequent tasks and retries a repaired row', async () => {
+    const a = device(), b = device(), server = new Server();
+    a.replica.enable(true);
+    b.replica.enable(true);
+    const focus = new FocusService(a.storage, vi.fn());
+    focus.start({ taskTitle: 'Private title', plannedMinutes: 240 });
+    focus.extend(60);
+    focus.extend(56);
+    expect(() => focus.extend(5)).toThrow('360');
+    const { id } = focus.end(true);
+    a.storage.raw.prepare('UPDATE focus_sessions SET planned_minutes=361 WHERE id=?').run(id);
+    const task = a.service.createTask({ title: 'Another task' });
+    await a.replica.cycle(server, signal);
+    await b.replica.cycle(server, signal);
+    expect([...server.records.keys()]).toEqual(['tasks' + task.id]);
+    expect(b.service.getTask(task.id)?.title).toBe(task.title);
+    expect(a.replica.pending()).toBe(1);
+    const reopened = new Replica(a.storage.raw, owner, vi.fn());
+    expect(reopened.blocked()).toEqual([{ kind: 'focus_sessions', id, reason: expect.stringContaining('360') }]);
+    expect(a.storage.raw.prepare('SELECT planned_minutes FROM focus_sessions WHERE id=?').pluck().get(id)).toBe(361);
+    reopened.retryBlocked();
+    expect(reopened.blocked()).toHaveLength(0);
+    await reopened.cycle(server, signal);
+    expect(reopened.blocked()).toHaveLength(1);
+    a.storage.raw.prepare('UPDATE focus_sessions SET planned_minutes=360 WHERE id=?').run(id);
+    expect(reopened.blocked()).toHaveLength(0);
+    await reopened.cycle(server, signal);
+    await b.replica.cycle(server, signal);
+    expect(b.storage.raw.prepare('SELECT planned_minutes FROM focus_sessions WHERE id=?').pluck().get(id)).toBe(360);
+    expect(reopened.pending()).toBe(0);
+  });
+
+  it('keeps the cursor and local database unchanged on invalid remote history', async () => {
+    const a = device(), b = device(), server = new Server();
+    a.replica.enable(true);
+    b.replica.enable(true);
+    const focus = new FocusService(a.storage, vi.fn());
+    focus.start({ taskTitle: 'Book', plannedMinutes: 25 });
+    const { id } = focus.end(true);
+    await a.replica.cycle(server, signal);
+    server.records.get('focus_sessions' + id)!.payload!.planned_minutes = 361;
+    await expect(b.replica.cycle(server, signal)).rejects.toThrow();
+    expect(b.replica.state().cursor).toBe(0);
+    expect(b.storage.raw.prepare('SELECT id FROM focus_sessions').get()).toBeUndefined();
+  });
+
+  it('upgrades an existing outbox without losing pending or unacknowledged edits', async () => {
+    const storage = new Storage(':memory:');
+    open.push(storage);
+    const { id } = new ProductivityService(storage).createTask({ title: 'Before upgrade' });
+    storage.raw.exec(`CREATE TABLE cloud_outbox (
+      kind TEXT NOT NULL, id TEXT NOT NULL, mutation TEXT NOT NULL, sent TEXT, PRIMARY KEY(kind,id)
+    )`);
+    const mutation = 'a'.repeat(32), sent = 'b'.repeat(32);
+    storage.raw.prepare("INSERT INTO cloud_outbox VALUES ('tasks',?,?,?)").run(id, mutation, sent);
+    const replica = new Replica(storage.raw, owner, vi.fn());
+    expect(storage.raw.prepare('SELECT * FROM cloud_outbox').get()).toEqual({ kind:'tasks', id, mutation, sent, invalid:null });
+    // This represents a device where capture had already been enabled.
+    storage.raw.exec('UPDATE cloud_identity SET initialized=1, enabled=1');
+    const server = new Server();
+    await replica.cycle(server, signal);
+    expect(server.records.get('tasks' + id)?.mutation).toBe(mutation);
+    expect(replica.pending()).toBe(0);
+  });
+
+  it('continues through a full batch of invalid keys without sending or displaying their contents', async () => {
+    const { storage, service, replica } = device(), server = new Server();
+    replica.enable(true);
+    const add = storage.raw.prepare('INSERT INTO tasks(id,title,created_at) VALUES (?,?,?)');
+    for (let n = 0; n < 25; n++) add.run('invalid-private-id-' + n, 'Private', new Date().toISOString());
+    const { id } = service.createTask({ title: 'Keep this' });
+    expect(await replica.cycle(server, signal)).toBe(true);
+    expect(await replica.cycle(server, signal)).toBe(false);
+    expect(replica.pending()).toBe(25);
+    expect(JSON.stringify(replica.blocked())).not.toContain('invalid-private-id');
+    expect([...server.records.keys()]).toEqual(['tasks' + id]);
+  });
+
+  it('does not lose an invalid local edit or stall the next pull when its remote version also changes', async () => {
+    const a = device(), b = device(), server = new Server();
+    a.replica.enable(true);
+    b.replica.enable(true);
+    const { id } = a.service.createTask({ title: 'Initial task' });
+    await a.replica.cycle(server, signal);
+    await b.replica.cycle(server, signal);
+    a.storage.raw.prepare("UPDATE tasks SET title='' WHERE id=?").run(id);
+    await a.replica.cycle(server, signal);
+    expect(a.replica.blocked()).toHaveLength(1);
+    b.service.updateTask({ id, title: 'Other edit' });
+    const next = b.service.createTask({ title: 'Unrelated' });
+    await b.replica.cycle(server, signal);
+    await a.replica.cycle(server, signal);
+    expect(a.service.getTask(next.id)?.title).toBe('Unrelated');
+    const conflict = a.replica.conflicts()[0]!;
+    expect(conflict.localIssue).toContain('title');
+    expect(() => a.replica.resolve({ ...conflict, type:'resolve', use:'local' })).toThrow('Correct');
+    expect(a.service.getTask(id)?.title).toBe('');
+    a.replica.resolve({ ...conflict, type:'resolve', use:'remote' });
+    expect(a.service.getTask(id)?.title).toBe('Other edit');
+    expect(a.replica.pending()).toBe(0);
+  });
+
   it('retains unsent changes across a real database close and restart while paused', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'scout-outbox-'));
     const path = join(directory, 'test.sqlite');

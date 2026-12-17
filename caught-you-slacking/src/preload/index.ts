@@ -7,6 +7,11 @@ const api: CysApi = {
   remember: text => ipcRenderer.invoke('scout:remember', text),
   scout: input => ipcRenderer.invoke('scout:ask', input),
   voice: request => ipcRenderer.invoke('scout:voice', request),
+  onVoiceCancelled: callback => {
+    const listener = (_event: Electron.IpcRendererEvent, id: string) => callback(id);
+    ipcRenderer.on('scout:cancelled', listener);
+    return () => ipcRenderer.removeListener('scout:cancelled', listener);
+  },
   scoutPanel: expanded => ipcRenderer.invoke('scout:panel', expanded),
   scoutPreferences: () => ipcRenderer.invoke('scout:preferences'),
   latestWork: runId => ipcRenderer.invoke('work:latest', runId),

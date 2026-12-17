@@ -1,13 +1,13 @@
 import Database from 'better-sqlite3';
 import { drizzle, type BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { app } from 'electron';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { copyFileSync, existsSync, unlinkSync, mkdirSync, readdirSync, statSync, openSync, readSync, closeSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { randomUUID } from 'node:crypto';
 import { schema, appRules } from './schema.js';
 import { eq } from 'drizzle-orm';
-import { discardScratch, protectBackup, scratchPath, withUnlockedBackup, type StorageAccount } from './protected_backup.js';
+import { discardScratch, hasBackupHeader, protectBackup, protectRestoreCopy, scratchPath, withUnlockedBackup, type StorageAccount } from './protected_backup.js';
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active', color TEXT NOT NULL DEFAULT '#D6A84B', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
@@ -119,7 +119,7 @@ function sha256FileSync(filePath: string): string {
   }
 }
 
-function inspectRestoreCandidate(filePath: string): { valid: boolean; error?: string } {
+function inspectRestoreCandidate(filePath: string, owner?: string | null): { valid: boolean; error?: string } {
   let candidate: Database.Database | null = null;
   try {
     candidate = new Database(filePath, { readonly: true, fileMustExist: true });
@@ -128,6 +128,10 @@ function inspectRestoreCandidate(filePath: string): { valid: boolean; error?: st
     const tables = (candidate.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map(row => row.name);
     const missing = REQUIRED_RESTORE_TABLES.filter(name => !tables.includes(name));
     if (missing.length) return { valid: false, error: `Staged database is missing required tables: ${missing.join(', ')}.` };
+    if (owner !== undefined && databaseOwner(candidate) !== owner) return { valid: false, error: 'Staged database belongs to a different profile.' };
+    if (tables.includes('schema_migrations') && Number(candidate.prepare('SELECT MAX(version) FROM schema_migrations').pluck().get()) > CURRENT_SCHEMA_MIGRATION_VERSION) {
+      return { valid: false, error: 'Restore requires a newer version of this app.' };
+    }
     return { valid: true };
   } catch (error) {
     return { valid: false, error: error instanceof Error ? error.message : 'Could not inspect staged database.' };
@@ -146,58 +150,141 @@ function hasActiveWork(db: Database.Database): boolean {
   return false;
 }
 
+function writeManifest(file: string, approval?: StorageAccount, destination = file) {
+  const digest = sha256FileSync(file);
+  const proof = approval ? approval.vault.encryptString('CYS restore v1/' + approval.replica + '/' + digest).toString('base64') : '';
+  writeFileSync(destination + '.sha256', digest + '  ' + basename(destination) + '\n' + proof, { flush: true });
+  return digest;
+}
+
+function queueRestore(source: string, pending: string, account?: StorageAccount) {
+  if (existsSync(pending)) throw new Error('A restore is already scheduled.');
+  // Publish the approval before renaming. A crash cannot promote an unconfirmed review.
+  const digest = writeManifest(source, account, pending);
+  renameSync(source, pending);
+  if (existsSync(source + '.sha256')) unlinkSync(source + '.sha256');
+  return digest;
+}
+
+function verifyManifest(path: string, approval?: StorageAccount) {
+  if (!existsSync(path + '.sha256') && !approval) return;
+  const [first, proof] = readFileSync(path + '.sha256', 'utf8').split(/\r?\n/);
+  const digest = sha256FileSync(path);
+  if (first?.trim().split(/\s+/)[0]?.toLowerCase() !== digest) throw new Error('Staged restore checksum does not match its manifest.');
+  if (approval && (!proof || approval.vault.decryptString(Buffer.from(proof, 'base64')) !== 'CYS restore v1/' + approval.replica + '/' + digest)) {
+    throw new Error('Restore confirmation does not match this profile and backup.');
+  }
+}
+
+function discardRestoreFile(path: string) {
+  discardScratch(path);
+  if (existsSync(path + '.sha256')) unlinkSync(path + '.sha256');
+}
+
+function keepRecoveryCopy(account: StorageAccount, source: string, name: string) {
+  const dir = join(account.directory, 'backups');
+  mkdirSync(dir, { recursive: true });
+  const destination = join(dir, name);
+  if (existsSync(destination)) throw new Error('Recovery copy already exists.');
+  protectRestoreCopy(account, source, destination);
+  writeManifest(destination);
+  return destination;
+}
+
+// Only remove scratch created by the restore pipeline. Preserve the old application's
+// retained rollback files by sealing and verifying them before removing the original.
+function recoverRestoreFiles(root: string, account?: StorageAccount) {
+  const files = readdirSync(root, { withFileTypes: true });
+  for (const entry of files) {
+    if (!entry.isFile()) continue;
+    const name = entry.name;
+    const path = join(root, name);
+    if (/^(?:restore-review\.(?:sqlite|bak)(?:\.tmp)?|restore-pending\.(?:sqlite|bak)\.tmp|restore-candidate-[0-9a-f-]{36}\.sqlite|caught-you-slacking\.sqlite\.(?:restore|rollback)-[0-9a-f-]{36}\.tmp|recovery-[0-9a-f-]{36}\.tmp)(?:-wal|-shm|-journal|\.sha256)?$/.test(name)) {
+      try { unlinkSync(path); }
+      catch { console.warn('[storage] Interrupted recovery scratch cleanup will be retried on startup.'); }
+    }
+  }
+  // An unavailable Windows vault or a full disk must not prevent scratch cleanup.
+  if (!account) return;
+  for (const entry of files) {
+    const name = entry.name;
+    if (!entry.isFile() || !/^caught-you-slacking\.sqlite\.(?:pre-restore-[\dTZ.-]+-[a-f0-9]{8}|corrupt-\d+)\.bak$/.test(name)) continue;
+    const path = join(root, name);
+    keepRecoveryCopy(account, path, 'recovered-' + randomUUID() + '-' + name);
+    discardRestoreFile(path);
+  }
+}
+
+function automaticBackup(name: string, account?: StorageAccount) {
+  // Restrict retention to generated archive names. Explicit exports and all
+  // rollback, recovery and retry copies are excluded.
+  return name.endsWith(account ? '.bak' : '.sqlite') &&
+    /^caught-you-slacking-backup-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d(?:\.\d{3}Z-[a-f0-9]{8})?\.(?:bak|sqlite)$/.test(name);
+}
+
 export function applyStagedRestore(
   stagedPath: string,
   livePath: string,
-  postSwapValidator: (filePath: string) => { valid: boolean; error?: string } = inspectRestoreCandidate
+  postSwapValidator: (filePath: string) => { valid: boolean; error?: string } = inspectRestoreCandidate,
+  account?: StorageAccount
 ): { applied: true; preRestoreBackupPath: string | null } {
-  const stagedManifestPath = `${stagedPath}.sha256`;
-  if (existsSync(stagedManifestPath)) {
-    const expected = /^([a-f0-9]{64})(?:\s|$)/i.exec(readFileSync(stagedManifestPath, 'utf8').trim())?.[1]?.toLowerCase();
-    if (!expected || expected !== sha256FileSync(stagedPath)) throw new Error('Staged restore checksum does not match its manifest.');
-  }
-  const candidateCheck = inspectRestoreCandidate(stagedPath);
-  if (!candidateCheck.valid) throw new Error(candidateCheck.error || 'Staged database failed validation.');
-
+  verifyManifest(stagedPath, account);
   const transactionId = randomUUID();
-  const replacementPath = `${livePath}.restore-${transactionId}.tmp`;
-  let preRestoreBackupPath: string | null = null;
-  try {
+  const apply = (candidate: string) => {
+    const check = inspectRestoreCandidate(candidate, account?.replica ?? null);
+    if (!check.valid) throw new Error(check.error || 'Staged database failed validation.');
+
+    let preRestoreBackupPath: string | null = null;
     if (existsSync(livePath)) {
-      const live = new Database(livePath);
+      const live = new Database(livePath, { fileMustExist: true });
       try {
+        if (databaseOwner(live) !== (account?.replica ?? null)) throw new Error('Local database belongs to a different profile.');
         if (hasActiveWork(live)) throw new Error('Restore application is blocked while a focus session, break, or routine is active.');
-        live.pragma('wal_checkpoint(TRUNCATE)');
+        const busy = live.pragma('wal_checkpoint(TRUNCATE)', { simple: true });
+        if (busy !== 0) throw new Error('Cannot save a complete recovery copy while the database is busy.');
       } finally { live.close(); }
-      preRestoreBackupPath = `${livePath}.pre-restore-${new Date().toISOString().replaceAll(':', '-')}-${transactionId.slice(0, 8)}.bak`;
-      copyFileSync(livePath, preRestoreBackupPath);
-      writeFileSync(`${preRestoreBackupPath}.sha256`, `${sha256FileSync(preRestoreBackupPath)}  ${basename(preRestoreBackupPath)}\n`, 'utf8');
+      const prefix = '.pre-restore-' + new Date().toISOString().replaceAll(':', '-') + '-' + transactionId.slice(0, 8) + '.bak';
+      if (account) {
+        preRestoreBackupPath = keepRecoveryCopy(account, livePath, basename(livePath) + prefix);
+      } else {
+        preRestoreBackupPath = livePath + prefix;
+        copyFileSync(livePath, preRestoreBackupPath);
+        writeManifest(preRestoreBackupPath);
+      }
     }
 
-    copyFileSync(stagedPath, replacementPath);
-    const replacementCheck = inspectRestoreCandidate(replacementPath);
-    if (!replacementCheck.valid) throw new Error(replacementCheck.error || 'Restore candidate failed validation before swap.');
-    for (const sidecar of [`${livePath}-wal`, `${livePath}-shm`]) if (existsSync(sidecar)) unlinkSync(sidecar);
-    renameSync(replacementPath, livePath);
-
-    const appliedCheck = postSwapValidator(livePath);
-    if (!appliedCheck.valid) {
-      if (!preRestoreBackupPath) throw new Error(appliedCheck.error || 'Restored database failed post-swap validation.');
-      const rollbackPath = `${livePath}.rollback-${transactionId}.tmp`;
-      copyFileSync(preRestoreBackupPath, rollbackPath);
-      renameSync(rollbackPath, livePath);
-      throw new Error(`Restored database failed post-swap validation and was rolled back: ${appliedCheck.error || 'integrity check failed'}`);
+    for (const suffix of ['-wal', '-shm']) if (existsSync(livePath + suffix)) unlinkSync(livePath + suffix);
+    renameSync(candidate, livePath);
+    try {
+      const appliedCheck = postSwapValidator(livePath);
+      if (!appliedCheck.valid) throw new Error(appliedCheck.error || 'Integrity check failed.');
+    } catch (error) {
+      if (!preRestoreBackupPath) throw error;
+      const rollback = (path: string) => {
+        for (const suffix of ['-wal', '-shm']) if (existsSync(livePath + suffix)) unlinkSync(livePath + suffix);
+        renameSync(path, livePath);
+      };
+      if (account) {
+        withUnlockedBackup(account, preRestoreBackupPath, rollback);
+      } else {
+        const temp = livePath + '.rollback-' + transactionId + '.tmp';
+        try { copyFileSync(preRestoreBackupPath, temp); rollback(temp); }
+        finally { discardScratch(temp); }
+      }
+      throw new Error('Restored database failed post-swap validation and was rolled back.', { cause: error });
     }
+    discardRestoreFile(stagedPath);
+    return { applied: true as const, preRestoreBackupPath };
+  };
 
-    unlinkSync(stagedPath);
-    if (existsSync(stagedManifestPath)) unlinkSync(stagedManifestPath);
-    for (const sidecar of [`${stagedPath}-wal`, `${stagedPath}-shm`]) if (existsSync(sidecar)) unlinkSync(sidecar);
-    return { applied: true, preRestoreBackupPath };
-  } catch (error) {
-    if (existsSync(replacementPath)) {
-      try { unlinkSync(replacementPath); } catch {}
-    }
-    throw error;
+  // The authenticated scratch can be renamed directly. The retained copy stays encrypted.
+  if (account) return withUnlockedBackup(account, stagedPath, apply);
+  const replacement = livePath + '.restore-' + transactionId + '.tmp';
+  try {
+    copyFileSync(stagedPath, replacement);
+    return apply(replacement);
+  } finally {
+    discardScratch(replacement);
   }
 }
 
@@ -222,12 +309,6 @@ export class Storage {
   constructor(customPath?: string, private readonly account?: StorageAccount) {
     if (account) mkdirSync(account.directory, { recursive: true });
     const usesDefaultPath = !customPath;
-    if (account && usesDefaultPath) {
-      // A hard shutdown may have interrupted an encrypted backup or restore preview.
-      for (const file of readdirSync(account.directory)) {
-        if (/^recovery-[0-9a-f-]{36}\.tmp(?:-wal|-shm|-journal)?$/.test(file)) unlinkSync(join(account.directory, file));
-      }
-    }
     let path = customPath;
     if (!path && account) path = join(account.directory, 'caught-you-slacking.sqlite');
     if (!path) {
@@ -239,23 +320,47 @@ export class Storage {
     }
     this.filePath = path;
 
-    // A validated restore is staged by the user in-app and applied before SQLite opens on next launch.
+    // A confirmed restore is applied before opening the live database. Incomplete
+    // review files never imply consent and are discarded on startup.
     if (path !== ':memory:' && usesDefaultPath) {
+      const root = account?.directory ?? app.getPath('userData');
+      const pending = join(root, account ? 'restore-pending.bak' : 'restore-pending.sqlite');
       try {
-        const root = account?.directory ?? app.getPath('userData');
-        const restorePending = join(root, 'restore-pending.sqlite');
-        if (existsSync(restorePending)) {
-          const check = this.verifyBackup(restorePending);
-          if (!check.valid) throw new Error(check.error);
-          const result = applyStagedRestore(restorePending, path);
-          console.info(`[storage] Staged restore applied. Pre-restore backup: ${result.preRestoreBackupPath ?? 'none (new database)'}`);
-        } else {
-          const unconfirmedReview = join(root, 'restore-review.sqlite');
-          for (const stale of [unconfirmedReview, `${unconfirmedReview}.sha256`]) if (existsSync(stale)) unlinkSync(stale);
+        recoverRestoreFiles(root, account);
+        const old = join(root, 'restore-pending.sqlite');
+        if (account && existsSync(old)) {
+          // A legacy checksum proves neither the user's approval nor its origin.
+          // Preserve the file for an explicit review, including after a failed migration.
+          keepRecoveryCopy(account, old, 'recovered-pending-' + randomUUID() + '.bak');
+          discardRestoreFile(old);
         }
-      } catch (error) {
-        // The live file remains intact if validation or the atomic swap fails; retain the staged file for retry.
-        console.error('[storage] Staged restore was not applied; continuing with the existing database:', error);
+        if (existsSync(pending)) {
+          applyStagedRestore(pending, path, inspectRestoreCandidate, account);
+        } else if (existsSync(pending + '.sha256')) {
+          unlinkSync(pending + '.sha256');
+        }
+      } catch {
+        // Leave failed candidates available for manual review, never silently
+        // overwrite newer work on a later restart after a failed restore.
+        if (account && existsSync(pending)) {
+          const name = 'restore-retry-' + randomUUID() + '.bak';
+          if (hasBackupHeader(pending)) {
+            const retry = join(this.getBackupsDir(), name);
+            renameSync(pending, retry);
+            if (existsSync(pending + '.sha256')) renameSync(pending + '.sha256', retry + '.sha256');
+          } else {
+            // Protect plain data even when the filename claims it is sealed.
+            try {
+              keepRecoveryCopy(account, pending, name);
+              discardRestoreFile(pending);
+            } catch {
+              // Keep the only source for the next startup if protection is unavailable.
+              console.warn('[storage] Recovery copy protection deferred. The original file was preserved.');
+            }
+          }
+        }
+        console.warn('[storage] Could not apply a staged restore. Check the current profile and review the backup again.');
+        if (!existsSync(path)) throw new Error('Cannot restore this database. The original recovery files have been preserved.');
       }
     }
 
@@ -337,41 +442,47 @@ export class Storage {
       },
       set: (target, property, value) => Reflect.set(target, property, value, target)
     }) as Database.Database;
-    if (path !== ':memory:') {
-      this.raw.pragma('journal_mode = WAL');
-      try {
-        const quickCheck = this.raw.pragma('quick_check', { simple: true });
-        if (quickCheck !== 'ok') {
-          console.error('[storage] SQLite quick_check integrity issue detected:', quickCheck);
-          const corruptBackup = `${path}.corrupt-${Date.now()}.bak`;
-          try { copyFileSync(path, corruptBackup); console.warn(`[storage] Created safety backup of corrupt database: ${corruptBackup}`); } catch {}
-        }
-      } catch (err) {
-        console.warn('[storage] quick_check could not be completed:', err);
-      }
-    }
-    this.raw.pragma('busy_timeout = 5000');
-    this.raw.pragma('foreign_keys = ON');
-
-    // Run versioned migrations idempotently
-    this.runMigrations();
-
-    this.raw.exec("UPDATE tasks SET updated_at = created_at WHERE updated_at = '' OR updated_at IS NULL");
-    this.raw.exec("UPDATE tasks SET status = 'completed' WHERE completed_at IS NOT NULL AND status = 'todo'");
     try {
-      this.raw.exec(`
-        INSERT INTO tasks_fts(task_id, title, description)
-        SELECT id, title, description FROM tasks
-        WHERE id NOT IN (SELECT task_id FROM tasks_fts);
-      `);
-    } catch {
-      /* ignore if fts already populated */
-    }
+      if (path !== ':memory:') {
+        this.raw.pragma('journal_mode = WAL');
+        try {
+          const quickCheck = this.raw.pragma('quick_check', { simple: true });
+          if (quickCheck !== 'ok') {
+            console.error('[storage] SQLite quick_check integrity issue detected:', quickCheck);
+            const corruptBackup = `${path}.corrupt-${Date.now()}.bak`;
+            if (account && usesDefaultPath) keepRecoveryCopy(account, path, basename(corruptBackup));
+            else if (!account) copyFileSync(path, corruptBackup);
+          }
+        } catch (err) {
+          console.warn('[storage] quick_check could not be completed:', err);
+        }
+      }
+      this.raw.pragma('busy_timeout = 5000');
+      this.raw.pragma('foreign_keys = ON');
 
-    this.db = drizzle(this.raw, { schema });
-    this.seedRules();
-    this.seedSettings();
-    this.seedProfile();
+      // Run versioned migrations idempotently
+      this.runMigrations();
+
+      this.raw.exec("UPDATE tasks SET updated_at = created_at WHERE updated_at = '' OR updated_at IS NULL");
+      this.raw.exec("UPDATE tasks SET status = 'completed' WHERE completed_at IS NOT NULL AND status = 'todo'");
+      try {
+        this.raw.exec(`
+          INSERT INTO tasks_fts(task_id, title, description)
+          SELECT id, title, description FROM tasks
+          WHERE id NOT IN (SELECT task_id FROM tasks_fts);
+        `);
+      } catch {
+        /* ignore if fts already populated */
+      }
+
+      this.db = drizzle(this.raw, { schema });
+      this.seedRules();
+      this.seedSettings();
+      this.seedProfile();
+    } catch (error) {
+      nativeDatabase.close();
+      throw error;
+    }
   }
 
   getQueryPerformanceSnapshot(): { sampleCount: number; totalQueries: number; over50Ms: number; maxMs: number; maxQueryLabel: string | null; p95Ms: number } {
@@ -522,9 +633,12 @@ export class Storage {
     } catch {}
 
     const pending = protectedAccount ? scratchPath(protectedAccount) : target;
+    let checksum: string;
     try {
       await this.raw.backup(pending);
-      if (protectedAccount) await protectBackup(protectedAccount, pending, target);
+      checksum = protectedAccount
+        ? await protectBackup(protectedAccount, pending, target)
+        : sha256FileSync(target);
     } catch (err) {
       if (!this.raw.open) {
         return {
@@ -543,22 +657,23 @@ export class Storage {
       if (protectedAccount) discardScratch(pending);
     }
 
-    const checksum = sha256FileSync(target);
     writeFileSync(`${target}.sha256`, `${checksum}  ${basename(target)}\n`, 'utf8');
 
     // Enforce retention policy on auto-backups in the default backups directory
     if (!destinationPath && existsSync(backupsDir)) {
       try {
         const files = readdirSync(backupsDir)
-          .filter(f => f.startsWith('caught-you-slacking-backup-') && /\.(sqlite|db|bak)$/.test(f))
+          .filter(f => f !== basename(target) && automaticBackup(f, this.account))
           .map(f => {
             const p = join(backupsDir, f);
             return { path: p, mtime: statSync(p).mtimeMs };
           })
           .sort((a, b) => b.mtime - a.mtime);
 
-        if (files.length > retentionCount) {
-          for (const oldFile of files.slice(retentionCount)) {
+        // The newly verified backup always survives clock changes or equal mtimes.
+        const keepPrior = Number.isSafeInteger(retentionCount) ? Math.max(1, retentionCount) - 1 : 9;
+        if (files.length > keepPrior) {
+          for (const oldFile of files.slice(keepPrior)) {
             try { unlinkSync(oldFile.path); } catch {}
             try { unlinkSync(`${oldFile.path}.sha256`); } catch {}
           }
@@ -586,7 +701,7 @@ export class Storage {
     let latestAutomaticBackupMs = 0;
     try {
       for (const fileName of readdirSync(backupsDir)) {
-        if (!fileName.startsWith('caught-you-slacking-backup-') || !/\.(sqlite|db|bak)$/.test(fileName)) continue;
+        if (!automaticBackup(fileName, this.account)) continue;
         const modifiedAt = statSync(join(backupsDir, fileName)).mtimeMs;
         latestAutomaticBackupMs = Math.max(latestAutomaticBackupMs, modifiedAt);
       }
@@ -774,58 +889,64 @@ export class Storage {
     }
   }
 
+  private reviewChecksum?: string;
+
+  private restorePath(phase: 'pending' | 'review') {
+    let root: string;
+    try { root = this.account?.directory ?? app.getPath('userData'); }
+    catch { root = process.cwd(); }
+    return join(root, 'restore-' + phase + (this.account ? '.bak' : '.sqlite'));
+  }
+
   stageRestore(sourceFilePath: string) {
-    const check = this.verifyBackup(sourceFilePath);
-    if (!check.valid) {
-      throw new Error(check.error || 'Cannot stage invalid or corrupted backup.');
-    }
+    this.reviewChecksum = undefined;
+    if (existsSync(this.restorePath('pending'))) throw new Error('Cancel the confirmed restore before reviewing another backup.');
     if (this.account && sourceFilePath.endsWith('.bak')) {
-      return withUnlockedBackup(this.account, sourceFilePath, path => this.stageSqlite(path, sourceFilePath));
+      verifyManifest(sourceFilePath);
+      let unlocked = false;
+      try {
+        return withUnlockedBackup(this.account, sourceFilePath, path => {
+          unlocked = true;
+          return this.stageSqlite(path, sourceFilePath);
+        });
+      } catch (error) {
+        if (unlocked) throw error;
+        throw new Error('Cannot unlock this backup. Use the original account and Windows profile, or choose another backup.');
+      }
     }
     return this.stageSqlite(sourceFilePath, sourceFilePath);
   }
 
   private stageSqlite(candidateSource: string, sourceFilePath: string) {
-    let targetDir = '';
+    const check = this.verifyBackup(candidateSource);
+    if (!check.valid) throw new Error(check.error || 'Cannot stage invalid or corrupted backup.');
+    const stagedPath = this.restorePath('review');
+    const temp = stagedPath + '.tmp';
+    // An unlocked backup is already a private disposable file. Never migrate
+    // a user-chosen SQLite export in place.
+    const candidatePath = candidateSource !== sourceFilePath ? candidateSource
+      : this.account ? scratchPath(this.account) : join(dirname(stagedPath), 'restore-candidate-' + randomUUID() + '.sqlite');
     try {
-      targetDir = this.account?.directory ?? app.getPath('userData');
-    } catch {
-      targetDir = process.cwd();
-    }
-
-    const stagedPath = join(targetDir, 'restore-review.sqlite');
-    const candidatePath = join(targetDir, `restore-candidate-${randomUUID()}.sqlite`);
-    let stagedStorage: Storage | null = null;
-    try {
-      copyFileSync(candidateSource, candidatePath);
-      stagedStorage = new Storage(candidatePath, this.account);
-      stagedStorage.close();
-      stagedStorage = null;
-
-      for (const sidecar of [`${candidatePath}-wal`, `${candidatePath}-shm`]) if (existsSync(sidecar)) unlinkSync(sidecar);
+      if (candidatePath !== candidateSource) copyFileSync(candidateSource, candidatePath);
+      const migrated = new Storage(candidatePath, this.account);
+      migrated.close();
       const migratedCheck = this.verifyBackup(candidatePath);
       if (!migratedCheck.valid) throw new Error(migratedCheck.error || 'Migrated restore candidate failed validation.');
-      let candidateDb: Database.Database | null = null;
-      let recordCounts: Record<string, number> = {};
+      const candidateDb = new Database(candidatePath, { readonly: true, fileMustExist: true });
+      let recordCounts: Record<string, number>;
       try {
-        candidateDb = new Database(candidatePath, { readonly: true, fileMustExist: true });
         const tableNames = (candidateDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{ name: string }>).map(row => row.name);
         recordCounts = Object.fromEntries(tableNames.map(name => {
           const escapedName = name.replaceAll('"', '""');
-          const row = candidateDb!.prepare(`SELECT COUNT(*) AS count FROM "${escapedName}"`).get() as { count: number };
+          const row = candidateDb.prepare(`SELECT COUNT(*) AS count FROM "${escapedName}"`).get() as { count: number };
           return [name, Number(row.count) || 0];
         }));
-      } finally {
-        candidateDb?.close();
-      }
+      } finally { candidateDb.close(); }
 
-      const candidateChecksum = sha256FileSync(candidatePath);
-      const stagedTemporaryPath = `${stagedPath}.tmp`;
-      copyFileSync(candidatePath, stagedTemporaryPath);
-      writeFileSync(`${stagedTemporaryPath}.sha256`, `${sha256FileSync(stagedTemporaryPath)}  ${basename(stagedPath)}\n`, 'utf8');
-      renameSync(stagedTemporaryPath, stagedPath);
-      renameSync(`${stagedTemporaryPath}.sha256`, `${stagedPath}.sha256`);
-      unlinkSync(candidatePath);
+      if (this.account) protectRestoreCopy(this.account, candidatePath, temp);
+      else copyFileSync(candidatePath, temp);
+      renameSync(temp, stagedPath);
+      this.reviewChecksum = writeManifest(stagedPath);
       return {
         staged: true,
         sourcePath: sourceFilePath,
@@ -836,67 +957,46 @@ export class Storage {
         requiresConfirmation: true,
         recordCounts,
         migrationVersion: migratedCheck.migrationVersion ?? CURRENT_SCHEMA_MIGRATION_VERSION,
-        checksum: candidateChecksum
+        checksum: this.reviewChecksum
       };
-    } catch (error) {
-      stagedStorage?.close();
-      for (const candidate of [candidatePath, `${candidatePath}-wal`, `${candidatePath}-shm`, `${stagedPath}.tmp`, `${stagedPath}.tmp.sha256`]) {
-        if (existsSync(candidate)) { try { unlinkSync(candidate); } catch {} }
-      }
-      throw error;
+    } finally {
+      discardScratch(candidatePath);
+      discardRestoreFile(temp);
     }
-
   }
 
   confirmRestore(reviewPath: string) {
-    let targetDir = '';
-    try {
-      targetDir = this.account?.directory ?? app.getPath('userData');
-    } catch {
-      targetDir = process.cwd();
+    const expected = this.restorePath('review');
+    if (resolve(reviewPath) !== resolve(expected) || !this.reviewChecksum || !existsSync(expected) ||
+        this.reviewChecksum !== sha256FileSync(expected)) {
+      throw new Error('The restore review candidate is no longer available. Review the backup again.');
     }
-    const expectedReviewPath = join(targetDir, 'restore-review.sqlite');
-    if (resolve(reviewPath) !== resolve(expectedReviewPath)) throw new Error('The restore review candidate is no longer available. Review the backup again.');
-    const check = this.verifyBackup(expectedReviewPath);
+    const check = this.verifyBackup(expected);
     if (!check.valid) throw new Error(check.error || 'The reviewed restore candidate is no longer valid.');
-
-    const pendingPath = join(targetDir, 'restore-pending.sqlite');
-    const pendingTemporaryPath = `${pendingPath}.tmp`;
-    copyFileSync(expectedReviewPath, pendingTemporaryPath);
-    writeFileSync(`${pendingTemporaryPath}.sha256`, `${sha256FileSync(pendingTemporaryPath)}  ${basename(pendingPath)}\n`, 'utf8');
-    renameSync(pendingTemporaryPath, pendingPath);
-    renameSync(`${pendingTemporaryPath}.sha256`, `${pendingPath}.sha256`);
-    for (const reviewedFile of [expectedReviewPath, `${expectedReviewPath}.sha256`]) if (existsSync(reviewedFile)) unlinkSync(reviewedFile);
-
+    const pending = this.restorePath('pending');
+    const checksum = queueRestore(expected, pending, this.account);
+    this.reviewChecksum = undefined;
     return {
       staged: true,
-      sourcePath: expectedReviewPath,
-      stagedPath: pendingPath,
-      message: 'Restore confirmed. Quit and restart CaughtYouSlacking to apply it atomically; a pre-restore copy will be kept.',
+      sourcePath: expected,
+      stagedPath: pending,
+      message: 'Restore confirmed. Quit and restart CaughtYouSlacking to apply it atomically. A pre-restore copy will be kept.',
       requiresRestart: true,
       confirmed: true,
       requiresConfirmation: false,
       migrationVersion: check.migrationVersion ?? CURRENT_SCHEMA_MIGRATION_VERSION,
-      checksum: sha256FileSync(pendingPath)
+      checksum
     };
   }
 
   cancelStagedRestore(): boolean {
-    let targetDir = '';
+    this.reviewChecksum = undefined;
+    const files = [this.restorePath('pending'), this.restorePath('review')];
+    const removed = files.some(path => existsSync(path));
     try {
-      targetDir = this.account?.directory ?? app.getPath('userData');
-    } catch {
-      targetDir = process.cwd();
-    }
-    const stagedFiles = [join(targetDir, 'restore-pending.sqlite'), join(targetDir, 'restore-review.sqlite')];
-    let removed = false;
-    try {
-      for (const stagedPath of stagedFiles) {
-        for (const filePath of [stagedPath, `${stagedPath}.sha256`]) {
-          if (!existsSync(filePath)) continue;
-          unlinkSync(filePath);
-          removed = true;
-        }
+      for (const file of files) {
+        discardRestoreFile(file);
+        discardRestoreFile(file + '.tmp');
       }
       return removed;
     } catch {

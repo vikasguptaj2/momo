@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { MAX_INITIAL_FOCUS_MINUTES, MAX_EXTENDED_FOCUS_MINUTES } from '../../shared/focus_limits.js';
 import type { BreakSession, FocusSession, StartFocusInput } from '../../shared/types.js';
 import type { Storage } from '../database/storage.js';
 
@@ -50,8 +51,8 @@ export class FocusService {
       throw new Error('There is no active focus session to extend.');
     }
     const newPlanned = current.plannedMinutes + minutes;
-    if (newPlanned > 360) {
-      throw new Error('Total planned focus duration cannot exceed 360 minutes.');
+    if (newPlanned > MAX_EXTENDED_FOCUS_MINUTES) {
+      throw new Error(`Total planned focus duration cannot exceed ${MAX_EXTENDED_FOCUS_MINUTES} minutes.`);
     }
     this.storage.raw.prepare('UPDATE focus_sessions SET planned_minutes = ? WHERE id = ?')
       .run(newPlanned, current.id);
@@ -116,8 +117,8 @@ export class FocusService {
     if (taskTitle.length > 160) {
       throw new Error('Task title cannot exceed 160 characters.');
     }
-    if (!Number.isInteger(input.plannedMinutes) || input.plannedMinutes < 1 || input.plannedMinutes > 240) {
-      throw new Error('Planned focus duration must be between 1 and 240 minutes.');
+    if (!Number.isInteger(input.plannedMinutes) || input.plannedMinutes < 1 || input.plannedMinutes > MAX_INITIAL_FOCUS_MINUTES) {
+      throw new Error(`Planned focus duration must be between 1 and ${MAX_INITIAL_FOCUS_MINUTES} minutes.`);
     }
 
     const now = new Date().toISOString();

@@ -312,7 +312,7 @@ function Companion() {
       <button disabled={busy} onClick={() => void act('take-break')}>Take a break</button>
     </div>
     <div className="pop-options gestures">{(['pet','highfive','stretch','listen'] as const).map((gesture,i) =>
-      <button key={gesture} onClick={() => handleGesture(gesture)}>{['Pet','High five','Stretch','Listen'][i]}</button>)}</div>
+      <button key={gesture} onClick={() => handleGesture(gesture)}>{['Pet','High five','Stretch','Perk up'][i]}</button>)}</div>
   </main>;
 }
 

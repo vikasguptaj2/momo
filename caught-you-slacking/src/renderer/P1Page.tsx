@@ -4097,7 +4097,7 @@ export function P1Page() {
                   onClick={() => void window.cys.companionGesture?.('listen')}
                   title="Ask Scout to listen (Keyboard: 4)"
                 >
-                  👂 Ask to Listen (4)
+                  Perk up (4)
                 </button>
               </div>
             </div>

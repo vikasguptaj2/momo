@@ -22,6 +22,8 @@ Pausing sync leaves existing server copies intact. The cloud database contains t
 
 ## Verification
 
+New focus sessions can last up to 240 minutes. Completed or cancelled sessions can include extensions up to 360 minutes. Invalid local records stay queued while eligible edits proceed. Check the affected records in Settings, correct the indicated field or import a corrected record and select **Sync now** to retry. A remote page that fails validation is rejected as a unit, leaving its cursor unchanged.
+
 Run `npm test -- src/main/cloud` with the Node-compatible SQLite build. The tests use in-memory SQLite, a simulated revision server and mocked requests for Cloudinary. For the SQL regression, run `psql -X -v ON_ERROR_STOP=1 -f supabase/tests/replica.sql` from this application directory **only against an empty, disposable PostgreSQL cluster**. The script simulates Supabase Auth tables and roles and rolls back the transaction. It should never target a Supabase project or an existing database.
 
 See [Supabase row security](https://supabase.com/docs/guides/database/postgres/row-level-security), [Edge Function authentication](https://supabase.com/docs/guides/functions/auth), [Cloudinary signatures](https://cloudinary.com/documentation/authentication_signatures) and [authenticated delivery](https://cloudinary.com/documentation/control_access_to_media).

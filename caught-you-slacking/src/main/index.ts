@@ -68,10 +68,13 @@ declare const __CYS_SUPABASE_KEY__: string;
 let profileSession: Electron.Session;
 let switching = false;
 let disposeCloud: (() => void) | undefined;
+let desktopVoice: ReturnType<typeof registerIpc> | undefined;
 
 // Each profile owns a process lifetime. No second profile can inherit live IPC,
 // SQLite handles, scheduled work, notification providers or a browser session.
 function switchProfile(revocation?: Promise<unknown>) {
+  desktopVoice?.reset();
+  desktopVoice = undefined;
   switching = true;
   disposeCloud?.();
   disposeCloud = undefined;
@@ -93,7 +96,7 @@ if (isSingleInstance) void app.whenReady().then(() => {
   const unlocked = auth.status().mode !== 'locked';
   profileSession = account ? session.fromPartition('persist:cys-' + account.replica)
     : unlocked ? session.defaultSession : session.fromPartition('sign-in');
-  const trusted = secureDesktopSession(profileSession, unlocked);
+  const trusted = secureDesktopSession(profileSession, unlocked, owner => desktopVoice?.canCapture(owner) === true);
   const isMain = (sender: Electron.WebContents) => !switching && sender === mainWindow?.webContents && trusted(sender);
   ipcMain.handle('account:request', (event, request: unknown) => {
     if (!isMain(event.sender) || event.senderFrame !== event.sender.mainFrame) throw new Error('Account access denied.');
@@ -143,6 +146,7 @@ function createMainWindow(ready?: () => void) {
   });
   windows.add(mainWindow);
   markStartupPhase('windowCreated');
+  mainWindow.webContents.once('dom-ready', () => markStartupPhase('rendererDomReady'));
   mainWindow.on('closed', () => { if (mainWindow) windows.delete(mainWindow); mainWindow = null; });
   mainWindow.removeMenu();
   mainWindow.webContents.on('render-process-gone', (_event, details) => {
@@ -309,7 +313,7 @@ function startDesktop(storage: Storage, trusted: (sender: Electron.WebContents) 
   });
   browserBridge = new BrowserBridgeService(p2, settings, broadcast, 47831);
   const readiness = new ReadinessService(storage, settings, monitor, p2, 47831, isSingleInstance, () => browserBridge!.getStatus(), mainModuleStartedAt);
-  registerIpc({ storage, focus, breaks, activity, settings, monitor, companion, milestones, workspace, productivity, recovery, routines, p1, p2, readiness, browserBridge }, broadcast, trusted);
+  desktopVoice = registerIpc({ storage, focus, breaks, activity, settings, monitor, companion, milestones, workspace, productivity, recovery, routines, p1, p2, readiness, browserBridge }, broadcast, trusted);
   readiness.setStartupPhaseProvider(() => ({ ...startupPhases }));
   markStartupPhase('ipcRegistered');
 
@@ -430,6 +434,7 @@ function startDesktop(storage: Storage, trusted: (sender: Electron.WebContents) 
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) openDesktop(); else mainWindow?.show(); });
 
   powerMonitor.on('suspend', () => {
+    desktopVoice?.reset();
     try { focus.handleSleep(); breaks.handleSleep(); } catch (error) { console.warn('Could not pause sessions before suspend:', error); }
     activity?.reset();
     monitor?.stop();

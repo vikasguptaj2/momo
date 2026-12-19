@@ -664,6 +664,12 @@ export class P1Service {
   }
 
   savePreference(key: string, value: unknown): P1State {
+    this.writePreference(key, value);
+    return this.getState();
+  }
+
+  // A startup write uses the same validation but needs no journal snapshot.
+  writePreference(key: string, value: unknown): void {
     const allowed = [
       'personality',
       'interactionFrequency',
@@ -745,8 +751,6 @@ export class P1Service {
 
     this.db.prepare('INSERT INTO scout_preferences(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
       .run(key, JSON.stringify(value));
-
-    return this.getState();
   }
 
   /**

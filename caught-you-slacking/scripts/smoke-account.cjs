@@ -57,14 +57,16 @@ if (!process.versions.electron) {
       db.exec(readFileSync(join(project, 'migrations', '0001_init.sql'), 'utf8'));
       db.exec("INSERT INTO user_settings VALUES ('onboardingCompleted','true'),('showCompanion','true'),('trackingEnabled','false')");
       if (mode === 'setup') db.exec("UPDATE user_settings SET value='false' WHERE key IN ('onboardingCompleted','showCompanion')");
+      if (mode === 'local') db.exec(`INSERT INTO focus_sessions
+        (id, task_title, started_at, resumed_at, planned_minutes, accumulated_seconds, status)
+        VALUES ('b21bf9cd-ddc2-4408-bb64-2ee654d38a81','Test interruption','2025-01-01T00:00:00Z','2025-01-01T00:01:00Z',25,97,'running')`);
       db.prepare('INSERT INTO tasks(id, title, created_at) VALUES (?, ?, ?)').run(
         '56f05a14-5ea4-44e8-9486-58d476261829', 'Prepare the project outline', new Date().toISOString()
       );
     } finally { db.close(); }
   }
 
-  // The smoke profiles never send an authentication request.
-  globalThis.fetch = async () => { throw new Error('The smoke profile is offline.'); };
+  require('./profile-windows.cjs').isolateIntegrations();
   dialog.showErrorBox = (_title, message) => { console.error(message); app.exit(1); };
   app.on('browser-window-created', (_event, win) => {
     win.show = win.showInactive = win.focus = () => {};
@@ -139,7 +141,12 @@ if (!process.versions.electron) {
       assert.equal(await evaluate("window.cys.completeSetup(null).then(()=>false,()=>true)"), true);
     } else {
       assert.equal(await evaluate("window.cys.getSettings().then(value=>value.onboardingCompleted)"), true);
-      assert.ok(await evaluate("window.cys.getDashboard().then(value=>!!value)"));
+      const recovered = await evaluate("window.cys.getDashboard().then(value=>value.activeSession)");
+      assert.equal(recovered.status, 'paused');
+      assert.equal(recovered.accumulatedSeconds, 112);
+      await waitFor(() => evaluate("!!document.querySelector('.side-timer')"), 'recovered timer in Today');
+      await evaluate("window.cys.endFocus(false)");
+      await waitFor(() => evaluate("!document.querySelector('.side-timer')"), 'ended recovery');
       await waitFor(() => evaluate("!!document.querySelector('nav, #main-content, .app-shell')"), 'workspace');
       const scout = await waitFor(() => renderer('companion.html'), 'desktop Scout');
       assert.equal(scout.webContents.session, window.webContents.session);

@@ -16,6 +16,11 @@ const mainEntry = join(projectRoot, 'out', 'main', 'index.js');
 const holdArg = process.argv.find(arg => arg.startsWith('--hold-ms='));
 const holdMs = Math.max(0, Math.min(120_000, holdArg ? Number(holdArg.split('=')[1]) || 0 : 60_000));
 const assertBudget = process.argv.includes('--assert-budget');
+if (process.argv.some(arg => arg.startsWith('--profile='))) {
+  const { default: profiler } = await import('./profile-windows.cjs');
+  await profiler.run(process.argv.slice(2));
+  process.exit(process.exitCode ?? 0);
+}
 const parentTemp = resolve(tmpdir());
 const profilePath = mkdtempSync(join(parentTemp, 'cys-perf-probe-'));
 let child;
@@ -29,6 +34,7 @@ async function stopProbeProcess() {
 async function runProbe(runHoldMs) {
   const startedAt = performance.now();
   let readyResult = null;
+  let uiSignalMs = null;
   let idleResult = null;
   let exited = false;
   let exitCode = null;
@@ -50,11 +56,14 @@ async function runProbe(runHoldMs) {
       else finish();
     };
 
-    child = spawn(electronExe, [mainEntry], {
+    const env = { ...process.env, CYS_PERF_PROBE: '1', CYS_PERF_PROBE_HOLD_MS: String(runHoldMs), CYS_DIAGNOSTICS_USER_DATA: profilePath };
+    delete env.ELECTRON_RUN_AS_NODE;
+    delete env.ELECTRON_RENDERER_URL;
+    child = spawn(electronExe, [mainEntry, '--user-data-dir=' + profilePath], {
       cwd: projectRoot,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'ignore'],
-      env: { ...process.env, CYS_PERF_PROBE: '1', CYS_PERF_PROBE_HOLD_MS: String(runHoldMs), CYS_DIAGNOSTICS_USER_DATA: profilePath }
+      env
     });
     child.once('error', error => finish(new Error(`Could not start the Electron probe (${error.name}).`)));
     child.once('exit', code => { exited = true; exitCode = code; finishWhenComplete(); });
@@ -64,9 +73,10 @@ async function runProbe(runHoldMs) {
       const lines = buffered.split(/\r?\n/);
       buffered = lines.pop() ?? '';
       for (const line of lines) {
+        if (line === '[CYS_PERF_PROBE_UI]') uiSignalMs ??= Math.round(performance.now() - startedAt);
         if (line.startsWith('[CYS_PERF_PROBE_READY] ')) {
           try {
-            readyResult = { elapsedMs: Math.round(performance.now() - startedAt), diagnostics: JSON.parse(line.slice('[CYS_PERF_PROBE_READY] '.length)) };
+            readyResult = { uiSignalMs, elapsedMs: Math.round(performance.now() - startedAt), diagnostics: JSON.parse(line.slice('[CYS_PERF_PROBE_READY] '.length)) };
             finishWhenComplete();
           } catch { finish(new Error('Startup probe emitted invalid readiness JSON.')); }
         } else if (line.startsWith('[CYS_PERF_PROBE_IDLE] ')) {
@@ -93,6 +103,11 @@ try {
     integrations: 'loopback bridge and tray/companion windows disabled to avoid connecting to a live installation',
     firstRunProcessToInteractiveMs: firstRun.ready.elapsedMs,
     steadyStateProcessToInteractiveMs: steadyRun.ready.elapsedMs,
+    firstUiSignalMs: firstRun.ready.uiSignalMs,
+    repeatUiSignalMs: steadyRun.ready.uiSignalMs,
+    firstSnapshotMs: firstRun.ready.diagnostics.snapshotMs ?? null,
+    repeatSnapshotMs: steadyRun.ready.diagnostics.snapshotMs ?? null,
+    thresholdsMs: { legacyRepeatBudget: 2500, documentedFirstGoal: 2500, documentedRepeatGoal: 2000 },
     mainModuleToInteractiveMs: steadyRun.ready.diagnostics.startup.mainModuleToInteractiveMs,
     mainStartupPhasesMs: steadyRun.ready.diagnostics.startup.phases,
     mainMemoryMbAtInteractive: steadyRun.ready.diagnostics.processes.mainMemoryMb,

@@ -7,32 +7,38 @@ const { PassThrough } = require('node:stream');
 const processes = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
 
-module.exports = function install(app) {
+function installProvider(app) {
+  assert.ok(!app.isReady(), 'Install synthetic capture before Chromium starts.');
   app.commandLine.appendSwitch('use-fake-device-for-media-stream');
   const original = processes.spawn;
-  let transcript = '';
-  let captures = 0;
-  let lists = 0;
+  const mock = { transcript: '', captures: 0, lists: 0, active: 0 };
   processes.spawn = (file, args, options) => {
     if (!/ScoutVoice\.exe$/i.test(file) || args[0] === 'presence') return original(file, args, options);
+    mock.active++;
     const child = Object.assign(new EventEmitter(), {
       stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
       kill() { child.emit('close', null); return true; }
     });
+    child.once('close', () => { mock.active--; });
     let bytes = 0;
     child.stdin.on('data', b => { bytes += b.length; });
     child.stdin.on('end', () => {
       if (args[0] === 'recognizers') child.stdout.write('[{"id":"test-en","locale":"en-IN","name":"Test English"}]');
-      if (args[0] === 'voices') lists++;
+      if (args[0] === 'voices') mock.lists++;
       if (args[0] === 'listen') {
         assert.ok(bytes > 0 && bytes % 2 === 0 && bytes <= 640000);
-        captures++;
-        child.stdout.write(transcript);
+        mock.captures++;
+        child.stdout.write(mock.transcript);
       }
       child.emit('close', 0);
     });
     return child;
   };
+  return mock;
+}
+
+module.exports = function install(app) {
+  const mock = installProvider(app);
   return async (evaluate, inScout, waitFor) => {
     const field = 'document.querySelector(".scout-form textarea")';
     const mic = 'document.querySelector(".scout-form button[aria-label=\\"Talk to Scout\\"]")';
@@ -62,10 +68,10 @@ module.exports = function install(app) {
     await waitFor(() => inScout('!!document.querySelector(".mic-on")'), 'mic available after Escape');
     await inScout('window.dispatchEvent(new Event("blur"))');
     await waitFor(() => inScout('!' + field + '.disabled'), 'blur releases mic');
-    assert.equal(captures, 0);
+    assert.equal(mock.captures, 0);
 
     async function dictate(run, text, hold = false) {
-      transcript = text;
+      mock.transcript = text;
       const key = type => run('window.dispatchEvent(new KeyboardEvent("' + type + '",{code:"KeyM",altKey:true}))');
       if (hold) await key('keydown');
       else await run(mic + '.click()');
@@ -99,12 +105,13 @@ module.exports = function install(app) {
     await dictate(inScout, 'Start my study workspace', true);
     assert.equal(await inScout(field + '.value'), 'Start my study workspace');
     assert.equal(await evaluate('!!document.querySelector(".ws-picker")'), false);
-    assert.equal(captures, 4);
-    assert.equal(lists, 0);
+    assert.equal(mock.captures, 4);
+    assert.equal(mock.lists, 0);
     return async () => {
       await waitFor(() => evaluate('document.querySelector(".voice-settings")?.textContent.includes("Test English")'), 'installed recognizers');
       assert.equal(await evaluate('document.querySelector(".voice-settings input[type=checkbox]").checked'), false);
-      assert.equal(lists, 0);
+      assert.equal(mock.lists, 0);
     };
   };
 };
+module.exports.installProvider = installProvider;

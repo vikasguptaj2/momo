@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Today } from './Today.js';
+import { serializeRefresh } from './refresh.js';
 import { AccountSettings } from './Account.js';
 import type { WorkRequest } from '../shared/work.js';
 import { CalendarDays, PanelsTopLeft, MessagesSquare, ChartNoAxesCombined, Activity, ArrowUpRight, BarChart3, Check, CheckCircle2, ChevronRight, CircleHelp, Clock3, Coffee, Focus, Heart, Home, Monitor, MoreHorizontal, Pause, Play, Plus, Settings, ShieldCheck, Sparkles, PawPrint, Trophy, Trash2, X, Code2, UserRound, ListChecks, Download, Copy, AlertTriangle, Eye } from 'lucide-react';
@@ -51,11 +52,11 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const interactiveReported = useRef(false);
-  const refresh = useCallback(async () => {
+  const refresh = React.useMemo(() => serializeRefresh(async () => {
     try {
-      const [dashboard, prefs] = await Promise.all([window.cys.getDashboard(), window.cys.getSettings()]);
+      const dashboard = await window.cys.getDashboard();
       setData(dashboard);
-      setSettings(prefs);
+      setSettings(dashboard.settings);
       if (!interactiveReported.current) {
         interactiveReported.current = true;
         requestAnimationFrame(() => requestAnimationFrame(() => { void window.cys.markDiagnosticsInteractive(); }));
@@ -67,7 +68,7 @@ export default function App() {
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not load your local workspace.');
     }
-  }, []);
+  }), []);
   useEffect(() => {
     void refresh();
     const off1 = window.cys.onDashboardUpdated(() => void refresh());
@@ -78,11 +79,24 @@ export default function App() {
       if (next === 'workspaces') openWork({});
       else if (groupFor(next)) setPage(next as Page);
     });
-    const refreshWhenVisible = () => { if (document.visibilityState === 'visible') void refresh(); };
-    const interval = window.setInterval(refreshWhenVisible, 15000);
+    return () => { off1(); off2(); off3(); off4(); };
+  }, [refresh, openWork]);
+  useEffect(() => {
+    // Setup has no live dashboard. Its completion already requests fresh data.
+    if (!settings?.onboardingCompleted) return;
+    let interval: number | undefined;
+    const schedule = () => {
+      window.clearInterval(interval);
+      if (!document.hidden) interval = window.setInterval(() => void refresh(), 15000);
+    };
+    const refreshWhenVisible = () => {
+      schedule();
+      if (!document.hidden) void refresh();
+    };
+    schedule();
     document.addEventListener('visibilitychange', refreshWhenVisible);
-    return () => { off1(); off2(); off3(); off4(); window.clearInterval(interval); document.removeEventListener('visibilitychange', refreshWhenVisible); };
-  }, [refresh]);
+    return () => { window.clearInterval(interval); document.removeEventListener('visibilitychange', refreshWhenVisible); };
+  }, [refresh, settings?.onboardingCompleted]);
   const [showShortcuts, setShowShortcuts] = useState(false);
 
   useEffect(() => {

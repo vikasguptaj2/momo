@@ -1,5 +1,5 @@
 import { app, BrowserWindow, dialog, Menu, Tray, nativeImage, ipcMain, powerMonitor, safeStorage, session } from 'electron';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { AccountService, publicConfig } from './accounts.js';
 import { secureDesktopSession } from './window_security.js';
@@ -28,10 +28,11 @@ const startupPhases: Record<string, number> = { mainModuleLoaded: 0 };
 const markStartupPhase = (name: string) => { startupPhases[name] = Math.round(performance.now() - mainModuleStartedAt); };
 const probePath = process.env.CYS_DIAGNOSTICS_USER_DATA;
 const performanceProbe = !app.isPackaged && process.env.CYS_PERF_PROBE === '1' && !!probePath &&
-  resolve(probePath).startsWith(join(tmpdir(), 'cys-perf-probe-'));
+  dirname(resolve(probePath)) === resolve(tmpdir()) && /^cys-perf-probe-[A-Za-z0-9]{6}$/.test(basename(probePath));
 if (performanceProbe && process.env.CYS_DIAGNOSTICS_USER_DATA) {
   // The probe always uses a throwaway profile so startup measurement cannot open a user's data.
   app.setPath('userData', resolve(process.env.CYS_DIAGNOSTICS_USER_DATA));
+  app.setPath('sessionData', resolve(process.env.CYS_DIAGNOSTICS_USER_DATA));
 }
 
 // Catch and log any unhandled rejections to prevent silent main-process exits
@@ -97,6 +98,7 @@ if (isSingleInstance) void app.whenReady().then(() => {
   profileSession = account ? session.fromPartition('persist:cys-' + account.replica)
     : unlocked ? session.defaultSession : session.fromPartition('sign-in');
   const trusted = secureDesktopSession(profileSession, unlocked, owner => desktopVoice?.canCapture(owner) === true);
+  markStartupPhase('profileSelected');
   const isMain = (sender: Electron.WebContents) => !switching && sender === mainWindow?.webContents && trusted(sender);
   ipcMain.handle('account:request', (event, request: unknown) => {
     if (!isMain(event.sender) || event.senderFrame !== event.sender.mainFrame) throw new Error('Account access denied.');
@@ -111,8 +113,11 @@ if (isSingleInstance) void app.whenReady().then(() => {
     }
   });
 
+  // The partition and account checks are in place. Start the sandboxed
+  // renderer alongside SQLite, then navigate once its guarded IPC is ready.
+  const firstWindow = createMainWindow();
   if (!unlocked) {
-    createMainWindow();
+    navigateMain(firstWindow);
     return;
   }
   const storage = new Storage(undefined, account ? {
@@ -126,7 +131,7 @@ if (isSingleInstance) void app.whenReady().then(() => {
     refresh.unref();
     app.once('before-quit', () => clearInterval(refresh));
   }
-  startDesktop(storage, sender => !switching && trusted(sender));
+  startDesktop(storage, sender => !switching && trusted(sender), firstWindow);
 }).catch(() => {
   console.error('[main] The desktop profile could not be opened.');
   if (!performanceProbe) dialog.showErrorBox('CaughtYouSlacking', 'Your profile could not be opened. Check the Windows account and access to the app data folder, then restart.');
@@ -137,7 +142,7 @@ app.on('window-all-closed', () => {
   if (!switching && process.platform !== 'darwin') { quitting = true; app.quit(); }
 });
 
-function createMainWindow(ready?: () => void) {
+function createMainWindow() {
   mainWindow = new BrowserWindow({
     width: 1440, height: 940, minWidth: 900, minHeight: 560,
     title: 'CaughtYouSlacking', show: false, backgroundColor: '#f7f9f5',
@@ -162,14 +167,19 @@ function createMainWindow(ready?: () => void) {
       }, 1000);
     }
   });
-  if (process.env.ELECTRON_RENDERER_URL) void mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL);
-  else void mainWindow.loadFile(join(__dirname, '../renderer/index.html'));
-  mainWindow.once('ready-to-show', () => { markStartupPhase('windowReady'); ready?.(); if (!performanceProbe) mainWindow?.show(); });
-  mainWindow.on('close', event => { if (ready && !quitting && process.platform === 'win32') { event.preventDefault(); mainWindow?.hide(); } });
+  return mainWindow;
 }
 
-function startDesktop(storage: Storage, trusted: (sender: Electron.WebContents) => boolean) {
-  const openDesktop = () => createMainWindow(() => readiness.markWindowReady());
+function navigateMain(win: BrowserWindow, ready?: () => void) {
+  win.once('ready-to-show', () => { markStartupPhase('windowReady'); ready?.(); if (!performanceProbe) win.show(); });
+  win.on('close', event => { if (ready && !quitting && process.platform === 'win32') { event.preventDefault(); win.hide(); } });
+  markStartupPhase('navigationStart');
+  if (process.env.ELECTRON_RENDERER_URL) void win.loadURL(process.env.ELECTRON_RENDERER_URL);
+  else void win.loadFile(join(__dirname, '../renderer/index.html'));
+}
+
+function startDesktop(storage: Storage, trusted: (sender: Electron.WebContents) => boolean, firstWindow: BrowserWindow) {
+  const openDesktop = (win = createMainWindow()) => navigateMain(win, () => readiness.markWindowReady());
   markStartupPhase('databaseInitialized');
   const settings = new SettingsService(storage);
   const p1 = new P1Service(storage.raw);
@@ -312,7 +322,7 @@ function startDesktop(storage: Storage, trusted: (sender: Electron.WebContents) 
     broadcast('dashboard:updated');
   });
   browserBridge = new BrowserBridgeService(p2, settings, broadcast, 47831);
-  const readiness = new ReadinessService(storage, settings, monitor, p2, 47831, isSingleInstance, () => browserBridge!.getStatus(), mainModuleStartedAt);
+  const readiness = new ReadinessService(storage, settings, monitor, p2, 47831, isSingleInstance, () => browserBridge!.getStatus(), mainModuleStartedAt, performanceProbe);
   desktopVoice = registerIpc({ storage, focus, breaks, activity, settings, monitor, companion, milestones, workspace, productivity, recovery, routines, p1, p2, readiness, browserBridge }, broadcast, trusted);
   readiness.setStartupPhaseProvider(() => ({ ...startupPhases }));
   markStartupPhase('ipcRegistered');
@@ -343,7 +353,7 @@ function startDesktop(storage: Storage, trusted: (sender: Electron.WebContents) 
     focus: Boolean(focusCheckpoint), automations: Boolean(automationCheckpoint), calendarSync: Boolean(calendarCheckpoint),
     routines: Boolean(ritualCheckpoint), backups: Boolean(backupCheckpoint), protection: Boolean(protectionCheckpoint)
   }));
-  openDesktop();
+  openDesktop(firstWindow);
   readiness.sampleRuntimeMetrics();
   diagnosticsCheckpoint = setInterval(() => readiness.sampleRuntimeMetrics(), 15000);
   diagnosticsCheckpoint.unref();
@@ -359,7 +369,10 @@ function startDesktop(storage: Storage, trusted: (sender: Electron.WebContents) 
   const syncCalendars = async () => {
     if (calendarSyncRunning) return;
     calendarSyncRunning = true;
-    try { await p2.syncConnectedCalendars(); broadcast('dashboard:updated'); }
+    try {
+      const results = await p2.syncConnectedCalendars();
+      if (results.length) broadcast('dashboard:updated');
+    }
     catch (error) { console.warn('Calendar synchronization error:', error); }
     finally { calendarSyncRunning = false; }
   };
@@ -417,8 +430,8 @@ function startDesktop(storage: Storage, trusted: (sender: Electron.WebContents) 
   if (activeCustomization) {
     try {
       const prefs=activeCustomization.config;
-      p1.savePreference('reducedMotion',Boolean(prefs.reducedMotion));
-      p1.savePreference('soundEnabled',Boolean(prefs.soundEnabled));
+      p1.writePreference('reducedMotion',Boolean(prefs.reducedMotion));
+      p1.writePreference('soundEnabled',Boolean(prefs.soundEnabled));
       settings.update({showCompanion:Boolean(prefs.showScout)});
       companion.setScale(Number(prefs.scoutScale)||100);
     } catch (error) { console.warn('Could not apply saved personalization profile:',error); }

@@ -831,7 +831,7 @@ export function registerIpc(services: IpcServices, broadcast: (channel: string, 
     return result;
   });
 
-  ipcMain.handle('dashboard:get', (): DashboardData => {
+  ipcMain.handle('dashboard:get', (): DashboardData & { settings: ReturnType<typeof settings.get> } => {
     const config = settings.get();
     const todayPlan = productivity.getDailyPlan();
     const lastMood = productivity.getMoodHistory(1)[0] ?? null;
@@ -841,7 +841,7 @@ export function registerIpc(services: IpcServices, broadcast: (channel: string, 
       rules: storage.db.select().from(appRules).all().map(x => ({ appName: x.appName, category: x.category as AppCategory, updatedAt: x.updatedAt })),
       milestones: milestones.list(), trackingEnabled: config.trackingEnabled, monitorStatus: monitor.getStatus(),
       profile: productivity.getProfile(), todayPlan, projects: productivity.listProjects(), lastMood,
-      dashboardLayout: p2.getDashboardLayout()
+      dashboardLayout: p2.getDashboardLayout(), settings: config
     };
   });
 

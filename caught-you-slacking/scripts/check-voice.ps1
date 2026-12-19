@@ -106,6 +106,7 @@ function Test-ScoutPhrases([byte[]]$Pcm) {
     $p95 = $sorted[[Math]::Ceiling(0.95 * $Runs) - 1]
     Write-Output "PASS $($engine.locale) synthetic two-phrase check ($($Pcm.Length) bytes). $result"
     if ($Runs -gt 1) {
+        Write-Output "Helper samples in launch order (ms) $($elapsed -join ', ')"
         Write-Output "Helper only, $Runs launches. Median $median ms, p95 $p95 ms."
     }
 }

@@ -15,7 +15,12 @@ export default defineConfig(({ mode }) => {
       __CYS_SUPABASE_KEY__: JSON.stringify(key)
     },
     envPrefix: ['MAIN_VITE_'],
-    build: { rollupOptions: { input: { index: resolve('src/main/index.ts') } } }
+    build: {
+      // Avoid opening hundreds of small modules during Windows startup.
+      // better-sqlite3 stays external so Electron loads its native binding.
+      externalizeDeps: { exclude: ['zod', 'drizzle-orm'] },
+      rollupOptions: { input: { index: resolve('src/main/index.ts') } }
+    }
   },
   preload: {
     // The sandboxed preload must remain a single CommonJS bundle.

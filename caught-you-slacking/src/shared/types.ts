@@ -2079,7 +2079,7 @@ export interface CysApi extends WorkAPI {
   p2StageDatabaseRestore(filePath?: string): Promise<StagedRestoreResult>;
   p2ConfirmStagedRestore(): Promise<StagedRestoreResult>;
   p2CancelStagedRestore(): Promise<boolean>;
-  getDashboard(): Promise<DashboardData>;
+  getDashboard(): Promise<DashboardData & { settings: UserSettings }>;
   getWorkspaceConfig(id?: string): Promise<WorkspaceConfig>;
   listWorkspacePresets(includeArchived?: boolean): Promise<WorkspacePreset[]>;
   createWorkspacePreset(kind: NonNullable<WorkspaceConfig['kind']>): Promise<WorkspacePreset>;

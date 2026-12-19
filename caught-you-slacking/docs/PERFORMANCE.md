@@ -1,5 +1,7 @@
 # Performance and diagnostics baseline
 
+For the December measurements, verified input timings and desktop workload, see the [Windows performance report](WINDOWS_PERFORMANCE.md). This page preserves the earlier single-run baseline.
+
 **Measured:** 2026-11-22  
 **Application:** CaughtYouSlacking 0.3.0, Windows Electron build  
 **Host:** Windows x64, 11th Gen Intel Core i3-1115G4, 4 logical CPUs, 7.75 GiB RAM

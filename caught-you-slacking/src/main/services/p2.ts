@@ -2186,7 +2186,11 @@ export class P2Service {
     return linked.map(item=>{let hasTimeDrift=false,driftMinutes=0;if(item.task_due_at){driftMinutes=Math.round(Math.abs(new Date(item.task_due_at).getTime()-new Date(item.event_start_at).getTime())/60000);if(driftMinutes>5)hasTimeDrift=true;}return {taskId:item.task_id,taskTitle:item.task_title,calendarEventId:item.calendar_event_id,eventTitle:item.event_title,eventStartAt:item.event_start_at,eventEndAt:item.event_end_at,taskDueAt:item.task_due_at,hasTimeDrift,driftMinutes};});
   }
   disconnectCalendar(provider:Provider){assertProvider(provider);this.db.prepare("UPDATE p2_calendar_connections SET encrypted_access_token='',encrypted_refresh_token='',expires_at=NULL,connected=0,account_email='',display_name='',sync_token='',delta_link='',last_sync_at=NULL,last_error='' WHERE provider=?").run(provider);this.db.prepare('DELETE FROM p2_calendar_events WHERE provider=?').run(provider);this.db.prepare('DELETE FROM p2_calendar_sources WHERE provider=?').run(provider);}
-  async syncConnectedCalendars(){const providers=(this.db.prepare('SELECT provider FROM p2_calendar_connections WHERE connected=1').all() as Array<{provider:Provider}>).map(row=>row.provider);const results:Array<{provider:Provider;ok:boolean;count?:number;error?:string}>=[];for(const provider of providers){try{const result=await this.syncCalendar(provider);results.push({provider,ok:true,count:result.synced});}catch(error){results.push({provider,ok:false,error:error instanceof Error?error.message:'Calendar sync failed.'});}}return results;}
+  connectedCalendarProviders(): Provider[] {
+    return this.db.prepare('SELECT provider FROM p2_calendar_connections WHERE connected=1 ORDER BY provider')
+      .pluck().all() as Provider[];
+  }
+  async syncConnectedCalendars(){const providers=this.connectedCalendarProviders();const results:Array<{provider:Provider;ok:boolean;count?:number;error?:string}>=[];for(const provider of providers){try{const result=await this.syncCalendar(provider);results.push({provider,ok:true,count:result.synced});}catch(error){results.push({provider,ok:false,error:error instanceof Error?error.message:'Calendar sync failed.'});}}return results;}
 
   saveCustomization(input: P2CustomizationInput): P2CustomizationProfile {
     const config = validateCustomizationInput(input);

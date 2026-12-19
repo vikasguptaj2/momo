@@ -49,24 +49,36 @@ function Companion() {
   const [isBatterySaver, setIsBatterySaver] = useState(false);
 
   const reactionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const messageTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const eventVersion = useRef(0);
 
   // Monitor document visibility & battery state to pause animations on battery saver / hidden window
   useEffect(() => {
     const onVisibility = () => setIsWindowVisible(!document.hidden);
     document.addEventListener('visibilitychange', onVisibility);
+    let disposed = false;
+    let detachBattery: (() => void) | undefined;
 
     if (typeof navigator !== 'undefined' && 'getBattery' in navigator) {
       (navigator as any).getBattery().then((battery: any) => {
+        if (disposed) return;
         const updateBattery = () => {
           setIsBatterySaver(!battery.charging && battery.level <= 0.2);
         };
         updateBattery();
         battery.addEventListener('chargingchange', updateBattery);
         battery.addEventListener('levelchange', updateBattery);
+        detachBattery = () => {
+          battery.removeEventListener('chargingchange', updateBattery);
+          battery.removeEventListener('levelchange', updateBattery);
+        };
       }).catch(() => {});
     }
 
     return () => {
+      disposed = true;
+      detachBattery?.();
+      clearTimeout(messageTimer.current);
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, []);
@@ -91,9 +103,13 @@ function Companion() {
     return () => clearTimeout(timer);
   }, [expanded, event]);
 
-  // Load preferences, companion state and system settings
+  // Keep IPC and media listeners stable. The callbacks still see the latest
+  // mute, quiet hours, sound preferences and gesture state.
+  const play = React.useEffectEvent((category: ScoutSoundCategory) => triggerSound(category));
+  const gestureFromEvent = React.useEffectEvent((gesture: ScoutGesture) => handleGesture(gesture));
   useEffect(() => {
     const off = window.cys.onCompanionEvent((ev) => {
+      ++eventVersion.current;
       setEvent(ev);
       // Play contextual event sound & speech
       let cat: ScoutSoundCategory | null = null;
@@ -104,7 +120,7 @@ function Companion() {
       else if (ev.kind === 'productive' || ev.kind === 'recovery') cat = 'interaction';
 
       if (cat) {
-        triggerSound(cat);
+        play(cat);
       }
 
     });
@@ -112,28 +128,9 @@ function Companion() {
     // Listen for remote gestures triggered via IPC / main window
     const offGesture = window.cys.onCompanionGesture?.((gesture: string) => {
       if (['pet', 'highfive', 'stretch', 'listen'].includes(gesture)) {
-        handleGesture(gesture as ScoutGesture);
+        gestureFromEvent(gesture as ScoutGesture);
       }
     });
-
-    void window.cys.getCompanionState().then(st => {
-      setIsMuted(st.isMuted);
-      if (st.latestEvent) setEvent(st.latestEvent);
-    }).catch(() => {});
-
-    void window.cys.scoutPreferences().then(st => {
-      setP1Prefs(st);
-    }).catch(() => {});
-
-    void window.cys.getProfile().then(p => {
-      if (p) {
-        setQuietHoursConfig({
-          timezone: p.timezone || 'UTC',
-          quietStartTime: p.quietStartTime || '22:00',
-          quietEndTime: p.quietEndTime || '08:00'
-        });
-      }
-    }).catch(() => {});
 
     // Listen for OS reduced-motion & high-contrast preferences
     let motionListener: ((e: MediaQueryListEvent) => void) | null = null;
@@ -152,7 +149,35 @@ function Companion() {
         motionMedia.removeEventListener('change', motionListener);
       }
     };
-  }, [p1Prefs.soundEnabled, p1Prefs.soundVolume, isMuted, quietHoursConfig.timezone, expanded]);
+  }, []);
+
+  // A main-window edit while chat was open can change quiet hours or
+  // accessibility. Keep these reads on collapse as well as on opening.
+  const receivedState = useRef(false);
+  useEffect(() => {
+    let active = true;
+    const version = eventVersion.current;
+    if (expanded || !receivedState.current) {
+      receivedState.current = false;
+      void window.cys.getCompanionState().then(st => {
+        if (!active) return;
+        receivedState.current = true;
+        setIsMuted(st.isMuted);
+        if (st.latestEvent && version === eventVersion.current) setEvent(st.latestEvent);
+      }).catch(() => {});
+    }
+    void Promise.allSettled([
+      window.cys.scoutPreferences().then(st => { if (active) setP1Prefs(st); }),
+      window.cys.getProfile().then(p => {
+        if (active && p) setQuietHoursConfig({
+          timezone: p.timezone || 'UTC',
+          quietStartTime: p.quietStartTime || '22:00',
+          quietEndTime: p.quietEndTime || '08:00'
+        });
+      })
+    ]);
+    return () => { active = false; };
+  }, [expanded]);
 
   // Synchronize accessibility styles to companion window root
   useEffect(() => {
@@ -228,22 +253,22 @@ function Companion() {
       }
       if (e.key === '1') {
         e.preventDefault();
-        handleGesture('pet');
+        gestureFromEvent('pet');
       } else if (e.key === '2') {
         e.preventDefault();
-        handleGesture('highfive');
+        gestureFromEvent('highfive');
       } else if (e.key === '3') {
         e.preventDefault();
-        handleGesture('stretch');
+        gestureFromEvent('stretch');
       } else if (e.key === '4') {
         e.preventDefault();
-        handleGesture('listen');
+        gestureFromEvent('listen');
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [p1Prefs, isMuted, quietHoursConfig]);
+  }, []);
 
   const act = async (action: Parameters<typeof window.cys.companionAction>[0], targetPage?: string) => {
     setBusy(true);
@@ -269,7 +294,8 @@ function Companion() {
         setIsMuted(true);
         setActionMessage('Scout muted for 1 hour.');
       }
-      setTimeout(() => setActionMessage(''), 3000);
+      clearTimeout(messageTimer.current);
+      messageTimer.current = setTimeout(() => setActionMessage(''), 3000);
     } catch {
       setActionMessage('Could not toggle mute.');
     }

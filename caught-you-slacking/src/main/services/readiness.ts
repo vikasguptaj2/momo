@@ -39,19 +39,26 @@ export class ReadinessService {
     private bridgePort = 47831,
     private isSingleInstance = true,
     private bridgeStatusProvider?: () => BrowserBridgeStatus,
-    mainStartedAt = performance.now()
+    mainStartedAt = performance.now(),
+    private readonly probe = false
   ) { this.mainStartedAt = mainStartedAt; }
 
   setSchedulerStatusProvider(provider: () => Record<string, boolean>): void { this.schedulerStatusProvider = provider; }
   setStartupPhaseProvider(provider: () => Record<string, number>): void { this.startupPhaseProvider = provider; }
   markWindowReady(): void { this.windowReadyAt ??= performance.now(); }
   markUiInteractive(): void {
-    this.uiInteractiveAt ??= performance.now();
-    if (process.env.CYS_PERF_PROBE !== '1') return;
+    if (this.uiInteractiveAt !== null) return;
+    this.uiInteractiveAt = performance.now();
+    if (!this.probe) return;
+    // Keep the legacy post-snapshot report comparable, with a separate receipt
+    // before SQLite validation. The input test belongs to the isolated driver.
+    console.info('[CYS_PERF_PROBE_UI]');
+    const started = performance.now();
     this.runtimeSamples = [];
     try { app.getAppMetrics(); } catch { /* establish a clean baseline for the idle sample window */ }
     const ready = this.getPerformanceDiagnostics();
-    console.info(`[CYS_PERF_PROBE_READY] ${JSON.stringify(ready)}`);
+    const snapshotMs = Math.round((performance.now() - started) * 100) / 100;
+    console.info(`[CYS_PERF_PROBE_READY] ${JSON.stringify({ ...ready, snapshotMs })}`);
     const holdMs = Math.max(0, Math.min(120_000, Number(process.env.CYS_PERF_PROBE_HOLD_MS) || 0));
     setTimeout(() => {
       console.info(`[CYS_PERF_PROBE_IDLE] ${JSON.stringify(this.getPerformanceDiagnostics())}`);
@@ -166,10 +173,7 @@ export class ReadinessService {
     let connectedCalendars: string[] = [];
     try {
       pairingTokenExists = Boolean(this.p2.getPairingToken());
-      const state = this.p2.getState();
-      connectedCalendars = (state.calendarConnections as Array<{ provider: string; connected?: number }>)
-        .filter(c => Boolean(c.connected))
-        .map(c => c.provider);
+      connectedCalendars = this.p2.connectedCalendarProviders();
     } catch {
       // P2 optional integration fallback
     }
